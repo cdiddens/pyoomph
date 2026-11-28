@@ -789,10 +789,19 @@ namespace pyoomph
 		 double JLagr;
        for(unsigned ipt_for_esize=0;ipt_for_esize<integral_pt()->nweight();ipt_for_esize++)		 
        {  
-          //double w = integral_pt()->weight(ipt_for_esize);
           oomph::Vector<double> s_for_esize(this->dim());
           for (unsigned int _i = 0; _i < this->dim(); _i++)	s_for_esize[_i] = integral_pt()->knot(ipt_for_esize, _i);
-          this->fill_shape_info_at_s(s_for_esize,0,req_dummy, JLagr, flag,NULL,0); // TODO: Potentially other history indices here
+          // The index MUST be this knot's: int_pt_weights_d_coords/_d2_coords come back with
+          // integral_pt()->weight(index) folded in, so passing 0 here weighted every knot with w_0 while
+          // the value below uses w_ipt (wrong position Jacobian of any element size on 3x3 Gauss,
+          // simplices, bricks - e.g. the SUPG tau). And it must fill the buffer it is read from: for an
+          // interface asking for its bulk/opposite element's size, shape_info is bulk_shapeinfo, not this
+          // element's thread buffer. Clobbering that buffer here is harmless, the per-integration-point
+          // fill rewrites it afterwards.
+          const double Jdet = this->fill_shape_info_at_s(s_for_esize, ipt_for_esize, req_dummy, shape_info, JLagr, flag, NULL, 0);
+          // w*J of this knot. Not shape_info->int_pt_weight[0]: that is only written per integration
+          // point, after this, and still holds a value from the previous element here.
+          const double wJ = integral_pt()->weight(ipt_for_esize) * Jdet;
           oomph::Vector<double> x_for_esize(this->nodal_dimension(),0.0);
           std::vector<double> dJdx(this->nodal_dimension(),0.0);
           std::vector<double> d2Jdx2(this->nodal_dimension()*this->nodal_dimension(),0.0);   
@@ -818,7 +827,7 @@ namespace pyoomph
 				 if (required.elemsize_Eulerian)
 				 {
 				   shape_info->elemsize_d_coords[i][l]+=shape_info->int_pt_weights_d_coords[i][l]*J;				  
-				   shape_info->elemsize_d_coords[i][l]+=shape_info->int_pt_weight[0]*dJdx[i]*shape_info->shape_Pos[l];
+				   shape_info->elemsize_d_coords[i][l]+=wJ*dJdx[i]*shape_info->shape_Pos[l];
 				 }
 				 if (require_hessian)
 				 {
@@ -830,9 +839,10 @@ namespace pyoomph
 	  		      		if (required.elemsize_Eulerian)
 				         {
 					   		shape_info->elemsize_d2_coords[i][j][l][m]+=shape_info->int_pt_weights_d2_coords[i][j][l][m]*J;
-					   		shape_info->elemsize_d2_coords[i][j][l][m]+=shape_info->int_pt_weight[0]*d2Jdx2[i*this->nodal_dimension()+j]*shape_info->shape_Pos[l]*shape_info->shape_Pos[m];  
+					   		// d2(wJ * J_F)/(dX^l_i dX^m_j): both cross terms, the second one was missing
+					   		shape_info->elemsize_d2_coords[i][j][l][m]+=wJ*d2Jdx2[i*this->nodal_dimension()+j]*shape_info->shape_Pos[l]*shape_info->shape_Pos[m];
 					   		shape_info->elemsize_d2_coords[i][j][l][m]+=shape_info->int_pt_weights_d_coords[i][l]*dJdx[j]*shape_info->shape_Pos[m];
-					   		
+					   		shape_info->elemsize_d2_coords[i][j][l][m]+=shape_info->int_pt_weights_d_coords[j][m]*dJdx[i]*shape_info->shape_Pos[l];
 				         }
 	  		      	}
 	  		      }

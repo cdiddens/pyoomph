@@ -297,7 +297,7 @@ def test_laplace_beltrami_on_a_curved_interface():
 # Moving mesh: the position columns of the Jacobian come from d_d2x_shape_dcoord
 # ---------------------------------------------------------------------------------------------
 
-def test_moving_mesh_position_jacobian_of_a_strong_laplacian():
+def test_moving_mesh_position_jacobian_of_a_strong_laplacian(capfd):
     """equation_compilation_flags.debug_jacobian_epsilon compares the analytic elemental Jacobian against a finite
     difference one and raises on a mismatch. The mesh is distorted on purpose: on a uniform
     Cartesian mesh enough terms vanish to hide a sign error."""
@@ -321,18 +321,16 @@ def test_moving_mesh_position_jacobian_of_a_strong_laplacian():
             self.add_equations(eqs @ "domain")
             self.equation_compilation_flags.debug_jacobian_epsilon = 1e-7
 
-    import io
-    import contextlib
-    buf = io.StringIO()
     with P() as p:
         p.initialise()
         _bilinear_distort(p.get_mesh("domain"))
+        capfd.readouterr()
         # Assembling is enough to trigger the comparison; the system itself need not converge.
         # A mismatch is reported on stdout (stop_on_jacobian_difference defaults to false), so the
-        # output has to be inspected rather than relying on an exception.
-        with contextlib.redirect_stdout(buf):
-            p.assemble_jacobian(with_residual=False)
-    out = buf.getvalue()
+        # output has to be inspected rather than relying on an exception. It is printed by the C++
+        # side, hence capfd: contextlib.redirect_stdout only sees sys.stdout and never caught it.
+        p.assemble_jacobian(with_residual=False)
+    out = capfd.readouterr().out
     assert "DIFFERENCES IN JACOBIAN" not in out, \
         "analytic and finite-difference Jacobians disagree:\n" + out[:4000]
 

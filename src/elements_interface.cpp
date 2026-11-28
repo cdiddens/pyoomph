@@ -2542,6 +2542,10 @@ namespace pyoomph
 		{
 			oomph::Vector<double> sbulk = this->local_coordinate_in_bulk(s);
 			double JLagrBulk;
+			// `index` is THIS element's knot, not one of the bulk element's, so whatever the bulk fill
+			// derives from integral_pt()->weight(index) (int_pt_weights_d_coords/_d2_coords in
+			// bulk_shapeinfo) is meaningless. Nothing reads it: the generated code only uses the
+			// integration weight sensitivities of its own buffer. Keep it that way, or pass a weight.
 			dynamic_cast<BulkElementBase *>(this->bulk_element_pt())->fill_shape_info_at_s(sbulk, index, *(required.bulk_shapes), shape_info->bulk_shapeinfo, JLagrBulk, flag, NULL, history_index);
 			if (required.bulk_shapes->bulk_shapes)
 			{
