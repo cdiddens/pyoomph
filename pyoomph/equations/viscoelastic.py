@@ -32,7 +32,8 @@ from ..generic import Equations
 from .generic import EnforcedBC
 from ..expressions import *  # Import grad et al
 from ..expressions.coordsys import AxisymmetricCoordinateSystem, AxisymmetryBreakingCoordinateSystem, CartesianCoordinateSystem
-from ..expressions.tensor_funcs import (DiagonalizeSymmetricTensor, LogConfTensorDecompositionAxisymmetric,
+from ..expressions.tensor_funcs import (DiagonalizeSymmetricTensor, LogConfGapFunctions,
+                                        LogConfTensorDecompositionAxisymmetric,
                                         LogConfTensorDecompositionCartesian2d, SymmetricMatrixExponential)
 
 from ..typings import *
@@ -445,15 +446,17 @@ class ViscoelasticEquations(Equations):
 
     .. warning::
 
-        A *stationary* solve started from the rest state can fail with SUPG switched on at full
+        With ``log_conf_method="eigendecomposition"``, a *stationary* solve started from the rest
+        state can fail with SUPG switched on at full
         strength, while the same solve converges without it. The cause is not the stabilisation: at
         rest the decomposition of :math:`\nabla\vec{u}` runs entirely through its degenerate branch,
         whose reported Jacobian is truncated (see the note above), and the SUPG term multiplies that
         same residual by :math:`\tau\left(\vec{u}\cdot\nabla w\right)`, amplifying the existing
         Jacobian error. Ramping ``supg_factor`` from 0 up to 1 on an already-converged solution walks
         past it without trouble, and changes the answer by O(1e-6) once there.
-        eigen_epsilon: eigenvalues of :math:`\mathbf{C}` closer than this are considered degenerate, see the note on the initial condition below.
-        use_FD: let the eigenvalue decompositions fill their Jacobian by finite differences instead of the analytic expressions.
+        log_conf_method: how the log-conformation terms are built. "smooth" (default) uses a closed form without eigenvectors that is smooth, with an exact Jacobian, also at degenerate eigenvalues, i.e. near :math:`\mathbf{C}=\mathbf{I}`. "eigendecomposition" is the previous Fattal-Kupferman decomposition in the eigenframe of :math:`\mathbf{C}`; it has :math:`1/(\lambda_1-\lambda_0)` terms and a hard switch at ``eigen_epsilon``, and can stall Newton in nearly relaxed flows. Both give the same residual away from degeneracy.
+        eigen_epsilon: only for ``log_conf_method="eigendecomposition"``: eigenvalues of :math:`\mathbf{C}` closer than this are considered degenerate, see the note on the initial condition below.
+        use_FD: only for ``log_conf_method="eigendecomposition"``: let the eigenvalue decompositions fill their Jacobian by finite differences instead of the analytic expressions.
         use_subexpression: wrap the decomposition results in subexpressions. Considerably reduces the size of the generated code.
         time_scheme: an optional time stepping scheme for the constitutive equation.
         output_conformation: add the conformation tensor components, its trace and the polymer stress as output fields.
@@ -461,6 +464,7 @@ class ViscoelasticEquations(Equations):
 
     .. note::
 
+        This note concerns ``log_conf_method="eigendecomposition"`` only.
         At rest :math:`\mathbf{C}=\mathbf{I}`, so all eigenvalues coincide and the first Newton step
         runs entirely through the degenerate branch of the decomposition of :math:`\nabla\vec{u}`.
         That branch returns the correct residual (:math:`\mathbf{B}=\operatorname{sym}\nabla\vec{u}`,
@@ -478,6 +482,7 @@ class ViscoelasticEquations(Equations):
                  add_polymer_stress_to_momentum: bool = True,
                  solve_out_of_plane_component: Literal["auto"] | bool = "auto",
                  stabilization: Literal["SUPG"] | None = None, supg_factor: ExpressionOrNum = 1,
+                 log_conf_method: Literal["smooth", "eigendecomposition"] = "smooth",
                  eigen_epsilon: float = 1e-7, use_FD: bool | float = False, use_subexpression: bool = True,
                  time_scheme: TimeSteppingScheme | None = None,
                  output_conformation: bool = True,
@@ -501,6 +506,10 @@ class ViscoelasticEquations(Equations):
                              "'SUPG', got " + str(stabilization))
         self.stabilization: Literal["SUPG"] | None = stabilization
         self.supg_factor = supg_factor
+        if log_conf_method not in {"smooth", "eigendecomposition"}:
+            raise ValueError("Viscoelastic equations argument 'log_conf_method' must be either "
+                             "'smooth' or 'eigendecomposition', got " + str(log_conf_method))
+        self.log_conf_method: Literal["smooth", "eigendecomposition"] = log_conf_method
         self.eigen_epsilon = eigen_epsilon
         self.use_FD = use_FD
         self.use_subexpression = use_subexpression
@@ -753,6 +762,9 @@ class ViscoelasticEquations(Equations):
     # of grad(u) needs the eigenvalues of C and only the in-plane pair comes out of the
     # eigendecomposition.
     def _conformation_from_log(self, psi: Expression) -> tuple[Expression, Expression, ExpressionOrNum]:
+        if self.log_conf_method == "smooth":
+            C, Cinv, third, _ = self._smooth_log_conformation(psi)
+            return C, Cinv, third
         in_plane = matrix([[psi[0, 0], psi[0, 1]], [psi[1, 0], psi[1, 1]]], fill_to_max_vector_dim=False)
         expC = self._in_plane_exponential(in_plane)
         expCinv = self._in_plane_exponential(-in_plane)
@@ -761,7 +773,58 @@ class ViscoelasticEquations(Equations):
         Cinv = self._se(matrix([[expCinv[0, 0], expCinv[0, 1], 0], [expCinv[1, 0], expCinv[1, 1], 0], [0, 0, third_inverse]]))
         return C, Cinv, third
 
+    # Eigen-free form of the log-conformation terms, smooth at degenerate eigenvalues (C -> I).
+    #
+    # Write the in-plane block of Psi as (tr Psi/2) I + Psi' with deviatoric part Psi' = [[a, b], [b, -a]],
+    # so that z = a^2 + b^2 = ((psi1 - psi0)/2)^2 for the eigenvalues psi0, psi1. Then
+    #
+    #   exp(Psi) = exp(tr Psi/2) * [cosh(sqrt z) I + sinh(sqrt z)/sqrt(z) Psi'],
+    #
+    # and the term of the Fattal-Kupferman decomposition, T = Omega*Psi - Psi*Omega + 2B, is
+    #
+    #   T = 2D + 2 (w - 2 f(z) r) [[b, -a], [-a, -b]],    T_zz = 2 G_zz,
+    #
+    # with G = grad(u), D = sym(G), w = (G_xy - G_yx)/2, r = a D_xy - b (D_xx - D_yy)/2 and
+    # f = (sqrt(z) coth(sqrt z) - 1)/(2z). The eigenframe version carries omega ~ 1/(lambda1 - lambda0),
+    # which enters T only multiplied by (psi1 - psi0); that product is what f(z) is. It agrees with
+    # B and Omega from LogConfTensorDecomposition* to round-off away from degeneracy (see
+    # dev_docs/logconf_smooth_decomposition.md for the derivation), but needs no eigenvectors, no
+    # degeneracy threshold, and all three functions of z are entire, so the Jacobian and Hessian
+    # are exact everywhere -- in particular at rest, where the eigendecomposition path has a
+    # truncated Jacobian.
+    #
+    # Returns C, C^-1, C_zz and a callable building T from grad(u).
+    def _smooth_log_conformation(self, psi: Expression):
+        a = (psi[0, 0] - psi[1, 1]) / 2
+        b = psi[0, 1]
+        half_trace = (psi[0, 0] + psi[1, 1]) / 2
+        z = self._se(a ** 2 + b ** 2)
+        cosh_term, sinh_term, f = LogConfGapFunctions()(z)
+        ep, em = self._se(exp(half_trace)), self._se(exp(-half_trace))
+        third, third_inverse = self._se(exp(psi[2, 2])), self._se(exp(-psi[2, 2]))
+        C = self._se(matrix([[ep * (cosh_term + sinh_term * a), ep * sinh_term * b, 0],
+                             [ep * sinh_term * b, ep * (cosh_term - sinh_term * a), 0], [0, 0, third]]))
+        Cinv = self._se(matrix([[em * (cosh_term - sinh_term * a), -em * sinh_term * b, 0],
+                                [-em * sinh_term * b, em * (cosh_term + sinh_term * a), 0], [0, 0, third_inverse]]))
+
+        def rate_term(G: Expression) -> Expression:
+            D01 = (G[0, 1] + G[1, 0]) / 2
+            w = (G[0, 1] - G[1, 0]) / 2
+            r = a * D01 - b * (G[0, 0] - G[1, 1]) / 2
+            k = self._se(2 * (w - 2 * f * r))
+            return matrix([[2 * G[0, 0] + k * b, 2 * D01 - k * a, 0],
+                           [2 * D01 - k * a, 2 * G[1, 1] - k * b, 0],
+                           [0, 0, 2 * G[2, 2]]])
+
+        return C, Cinv, third, rate_term
+
     def _log_conformation_residual(self, psi: Expression, gradu: Expression, transported: Expression, identity: Expression):
+        if self.log_conf_method == "smooth":
+            C, Cinv, _, rate_term = self._smooth_log_conformation(psi)
+            trC = trace(C)
+            relax = self.model.log_relaxation_matrix(C, Cinv, trC, identity) / self.relaxation_time
+            return transported - rate_term(gradu) + relax, C, trC
+
         axisym = self._is_axisymmetric()
 
         C, Cinv, third = self._conformation_from_log(psi)

@@ -1452,6 +1452,140 @@ class SymmetricMatrixExponential(CustomMultiReturnExpression):
             raise RuntimeError("TODO: Axisymmetric case here")
 
 
+class LogConfGapFunctions(CustomMultiReturnExpression):
+    r"""
+    The three scalar functions of the eigenvalue gap that the eigen-free log-conformation terms need.
+
+    Called with the single argument :math:`z=\left(\frac{\psi_1-\psi_0}{2}\right)^2`, i.e. a quarter of
+    the squared gap between the two in-plane eigenvalues of a symmetric 2x2 tensor
+    :math:`\boldsymbol{\Psi}`, which is the polynomial :math:`z=\frac{1}{4}(\Psi_{xx}-\Psi_{yy})^2+\Psi_{xy}^2`
+    of its entries. Returns, with :math:`y=\sqrt{z}`,
+
+    * :math:`\cosh y` and :math:`\sinh(y)/y`, which give :math:`\exp(\boldsymbol{\Psi})=e^{\operatorname{tr}\boldsymbol{\Psi}/2}\left[\cosh y\,\mathbf{I}+\frac{\sinh y}{y}\boldsymbol{\Psi}'\right]` with :math:`\boldsymbol{\Psi}'` the deviatoric part,
+    * :math:`f=\frac{y\coth y-1}{2y^2}`, the factor of the Fattal-Kupferman rotation term once the
+      :math:`1/(\lambda_1-\lambda_0)` of the eigenframe decomposition is multiplied out.
+
+    All three are entire functions of z, so values and derivatives of any order are smooth at the
+    degenerate point z=0 (isotropic conformation). That is the point of passing z rather than
+    :math:`\sqrt{z}`: the derivative of the square root would be singular there.
+
+    Internally everything is expressed through :math:`\varphi_n(z)=\sum_k (z/2)^k/(k!\,(2n+2k+1)!!)`
+    (modified spherical Bessel functions, :math:`\varphi_n=i_n(y)/y^n`), with
+    :math:`\varphi_n'=\varphi_{n+1}/2`: :math:`\sinh(y)/y=\varphi_0`, :math:`\cosh y=\varphi_0+z\varphi_1`,
+    :math:`f=\varphi_1/(2\varphi_0)`. The series is used below z=4, the closed forms with the upward
+    recurrence :math:`\varphi_{n+1}=(\varphi_{n-1}-(2n+1)\varphi_n)/z` above, where it loses at most
+    about one digit.
+    """
+
+    series_limit = 4.0
+
+    def __init__(self) -> None:
+        super().__init__()
+
+    def get_num_returned_scalars(self, nargs: int) -> int:
+        if nargs != 1:
+            raise RuntimeError("LogConfGapFunctions takes a single argument")
+        return 3
+
+    @classmethod
+    def phi(cls, z: float) -> list[float]:
+        """phi_0 .. phi_3 at z"""
+        if z < cls.series_limit:
+            res = []
+            for n in range(4):
+                t = 1.0
+                for j in range(1, 2 * n + 2, 2):
+                    t /= j
+                s = t
+                for k in range(60):
+                    t *= 0.5 * z / ((k + 1) * (2 * n + 2 * k + 3))
+                    s += t
+                    if abs(t) <= 1e-17 * abs(s):
+                        break
+                res.append(s)
+            return res
+        y = numpy.sqrt(z)
+        p0 = numpy.sinh(y) / y
+        p1 = (numpy.cosh(y) - p0) / z
+        p2 = (p0 - 3 * p1) / z
+        p3 = (p1 - 5 * p2) / z
+        return [p0, p1, p2, p3]
+
+    def _all(self, z: float):
+        p0, p1, p2, p3 = self.phi(z)
+        values = [p0 + z * p1, p0, p1 / (2 * p0)]
+        first = [p0 / 2, p1 / 2, (p2 * p0 - p1 * p1) / (4 * p0 * p0)]
+        second = [p1 / 4, p2 / 4, ((p3 * p0 - p1 * p2) * p0 / 2 - (p2 * p0 - p1 * p1) * p1) / (4 * p0 ** 3)]
+        return values, first, second
+
+    def eval(self, flag: int, arg_list: NPFloatArray, result_list: NPFloatArray, derivative_matrix: NPFloatArray) -> None:
+        values, first, _ = self._all(arg_list[0])
+        result_list[:] = values
+        if flag:
+            derivative_matrix[:, 0] = first
+
+    def eval_second_derivatives(self, arg_list: NPFloatArray, result_list: NPFloatArray, derivative_matrix: NPFloatArray, second_derivative_tensor: NPFloatArray) -> None:
+        values, first, second = self._all(arg_list[0])
+        result_list[:] = values
+        derivative_matrix[:, 0] = first
+        second_derivative_tensor[:, 0, 0] = second
+
+    _C_PHI = """
+        const double z=arg_list[0];
+        double phi[4];
+        if (z<%s)
+        {
+          int n,k,j;
+          for (n=0;n<4;n++)
+          {
+            double t=1.0, s;
+            for (j=1;j<=2*n+1;j+=2) t/=j;
+            s=t;
+            for (k=0;k<60;k++)
+            {
+              t*=0.5*z/((k+1)*(2*n+2*k+3));
+              s+=t;
+              if (fabs(t)<=1e-17*fabs(s)) break;
+            }
+            phi[n]=s;
+          }
+        }
+        else
+        {
+          const double y=sqrt(z);
+          phi[0]=sinh(y)/y;
+          phi[1]=(cosh(y)-phi[0])/z;
+          phi[2]=(phi[0]-3*phi[1])/z;
+          phi[3]=(phi[1]-5*phi[2])/z;
+        }
+        result_list[0]=phi[0]+z*phi[1];
+        result_list[1]=phi[0];
+        result_list[2]=phi[1]/(2*phi[0]);
+        """
+
+    def generate_c_code(self) -> str:
+        return "// LogConfGapFunctions\n        {" + (self._C_PHI % repr(self.series_limit)) + """
+        if (flag)
+        {
+          derivative_matrix[0]=phi[0]/2;
+          derivative_matrix[1]=phi[1]/2;
+          derivative_matrix[2]=(phi[2]*phi[0]-phi[1]*phi[1])/(4*phi[0]*phi[0]);
+        }
+        }
+        """
+
+    def generate_c_code_second_derivatives(self) -> str:
+        # Not via CURRENT_MULTIRET_FUNCTION: all three orders come out of the same four phi's.
+        return "// LogConfGapFunctions, second derivatives\n        {" + (self._C_PHI % repr(self.series_limit)) + """
+        derivative_matrix[0]=phi[0]/2;
+        derivative_matrix[1]=phi[1]/2;
+        derivative_matrix[2]=(phi[2]*phi[0]-phi[1]*phi[1])/(4*phi[0]*phi[0]);
+        second_derivative_tensor[0]=phi[1]/4;
+        second_derivative_tensor[1]=phi[2]/4;
+        second_derivative_tensor[2]=((phi[3]*phi[0]-phi[1]*phi[2])*phi[0]/2-(phi[2]*phi[0]-phi[1]*phi[1])*phi[1])/(4*phi[0]*phi[0]*phi[0]);
+        }
+        """
+
 
 class InvertMatrix(CustomMultiReturnExpression):
     """

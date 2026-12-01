@@ -403,7 +403,7 @@ def _tensor_callbacks():
     from pyoomph.expressions.tensor_funcs import (DiagonalizeSymmetricTensor, InvertMatrix,
                                                   LogConfTensorDecompositionAxisymmetric,
                                                   LogConfTensorDecompositionCartesian2d,
-                                                  SymmetricMatrixExponential)
+                                                  SymmetricMatrixExponential, LogConfGapFunctions)
     cart = CartesianCoordinateSystem()
     logconf_args = [0.9, 0.1, 0.1, 1.2, 0.3, -0.2, 0.15, 0.25, 1.1, 0.7]
     return [
@@ -417,6 +417,9 @@ def _tensor_callbacks():
         ("DiagonalizeSymmetricTensor", DiagonalizeSymmetricTensor(cart, 2), [1.4, 0.25, 0.9]),
         ("LogConfCartesian2d", LogConfTensorDecompositionCartesian2d(), logconf_args),
         ("LogConfAxisymmetric", LogConfTensorDecompositionAxisymmetric(), logconf_args + [0.8]),
+        # both sides of the switch from the series to the closed forms at z=4
+        ("LogConfGapFunctions-series", LogConfGapFunctions(), [0.7]),
+        ("LogConfGapFunctions-closed", LogConfGapFunctions(), [6.5]),
     ]
 
 
