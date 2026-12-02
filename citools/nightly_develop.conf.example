@@ -23,6 +23,14 @@ KEEP_RUNS=30
 # a few GB free; do not point it back at a tmpfs.
 NIGHTLY_TMPDIR=""
 
+# Branch a fully green run is merged into and pushed, e.g. "main". Only a PASS with nothing
+# skipped qualifies, and exactly the commit that was tested is merged (not whatever develop
+# has moved on to during the run). If the merge or the push fails -- a conflict with a fix
+# made directly on main, a rejected push -- the run is reported as FAILED. The checkout is
+# switched back to develop afterwards in any case. Needs push access without a prompt, e.g.
+# `git config credential.helper store` or an SSH key without passphrase. Empty switches it off.
+PROMOTE_TO=""
+
 # ------------------------------------------------------------------ environment ----
 #
 # cron starts with almost no environment: no conda, no venv, often no /usr/local/bin in

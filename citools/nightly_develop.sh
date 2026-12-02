@@ -16,6 +16,9 @@
 # PYOOMPH_NIGHTLY_CONF). See nightly_develop.conf.example; it holds the SMTP password, so
 # chmod 600 it.
 #
+# With PROMOTE_TO set (e.g. "main"), a fully green run also merges the commit it tested into
+# that branch and pushes it, then switches back to develop; if that fails, the run fails.
+#
 #   --force      run even if origin/develop has not moved (for testing the setup)
 #   --test-mail  send a one-line mail and exit, to prove the mail path works
 #
@@ -77,6 +80,7 @@ MAIL_LOG_TAIL=60
 PYTEST_DETAIL_LINES=150
 TIMING_TOP=10   # how many scripts the timing section of the mail names; 0 switches the section off
 BRANCH="develop"
+PROMOTE_TO=""   # e.g. "main": merge a fully green commit into it and push; empty switches it off
 
 CONFIG="${PYOOMPH_NIGHTLY_CONF:-$HOME/.pyoomph_nightly.conf}"
 if [ -f "$CONFIG" ]; then
@@ -1021,6 +1025,88 @@ else
     SUBJECT="[pyoomph nightly] $BRANCH ${REMOTE_SHA:0:12} FAILED: $(IFS=', '; echo "${FAILED_STEPS[*]}")"
 fi
 
+# -------------------------------------------------------------------- promote ---
+#
+# A fully green run merges the commit it tested -- REMOTE_SHA, not whatever origin/$BRANCH is by now:
+# the run takes hours and someone may have pushed meanwhile -- into PROMOTE_TO and pushes it. Only a
+# PASS without skips qualifies: a run that skipped the MPI tests or a tutorial pass has not tested
+# what main is supposed to guarantee. Anything that goes wrong here (main moved in a way that
+# conflicts, a local main with commits of its own, a rejected push, a checkout edited during the
+# run) fails the run, so it is in the subject line rather than in a log nobody reads. The checkout
+# is put back on $BRANCH in every case.
+#
+# The commit is already recorded as tested, so a promotion that failed is not retried by itself the
+# next night unless develop moves: fix the cause, then run with --force.
+PROMOTE_RC=""
+PROMOTE_NOTE=""
+promote() {
+    local g=(git -C "$REPO_DIR") ahead i
+    echo "+ promoting $BRANCH ${REMOTE_SHA:0:12} into $PROMOTE_TO"
+    "${g[@]}" fetch origin || { echo "git fetch failed"; return 1; }
+    if [ -n "$("${g[@]}" status --porcelain --untracked-files=no)" ]; then
+        echo "the checkout has uncommitted changes (edited during the run?), refusing to switch branches:"
+        "${g[@]}" status --porcelain --untracked-files=no
+        return 1
+    fi
+    if ! "${g[@]}" rev-parse --verify --quiet "origin/$PROMOTE_TO" >/dev/null; then
+        echo "origin/$PROMOTE_TO does not exist"; return 1
+    fi
+    # main commits that develop lacks (urgent fixes made directly on main) make this a real merge,
+    # i.e. a combination nobody tested. Allowed, since those fixes have to reach develop anyway, but
+    # said in the report.
+    ahead="$("${g[@]}" log --oneline --no-decorate "$REMOTE_SHA..origin/$PROMOTE_TO")"
+    if [ -n "$ahead" ]; then
+        echo "note: origin/$PROMOTE_TO has commits that ${REMOTE_SHA:0:12} lacks, so this is a merge commit:"
+        printf '%s\n' "$ahead"
+        PROMOTE_NOTE="merge commit: $PROMOTE_TO had $(printf '%s\n' "$ahead" | wc -l) commit(s) $BRANCH lacks -- that combination was not tested"
+    fi
+    if "${g[@]}" show-ref --verify --quiet "refs/heads/$PROMOTE_TO"; then
+        "${g[@]}" checkout "$PROMOTE_TO" &&
+            "${g[@]}" merge --ff-only "origin/$PROMOTE_TO" ||
+            { echo "local $PROMOTE_TO cannot be fast-forwarded to origin/$PROMOTE_TO (commits of its own?)"; return 1; }
+    else
+        "${g[@]}" checkout -b "$PROMOTE_TO" --track "origin/$PROMOTE_TO" || return 1
+    fi
+    if ! "${g[@]}" merge --no-edit -m "Merge $BRANCH ${REMOTE_SHA:0:12} into $PROMOTE_TO (nightly PASS)" "$REMOTE_SHA"; then
+        echo "merge failed (conflicts?), aborting it"
+        "${g[@]}" merge --abort
+        return 1
+    fi
+    for i in 1 2 3 4; do
+        "${g[@]}" push origin "$PROMOTE_TO" && return 0
+        echo "push failed (attempt $i)"
+        sleep $((2 ** i))
+    done
+    # Leave no unpushed merge behind on the local main: the next promotion would push it along.
+    "${g[@]}" reset --hard "origin/$PROMOTE_TO"
+    return 1
+}
+if [ -n "$PROMOTE_TO" ]; then
+    if [ "$VERDICT" != "PASS" ]; then
+        step_line "promote to $PROMOTE_TO" "not attempted (run failed)"
+    elif [ -n "$SKIPNOTE" ]; then
+        step_line "promote to $PROMOTE_TO" "not attempted ($SKIPNOTE skipped)"
+    else
+        promote_start=$SECONDS
+        promote >"$RUN_DIR/promote.log" 2>&1
+        PROMOTE_RC=$?
+        # Back to develop whatever happened above. Failing to do so leaves the next night testing the
+        # wrong branch's working tree, so that is a failure too.
+        if ! git -C "$REPO_DIR" checkout "$BRANCH" >>"$RUN_DIR/promote.log" 2>&1; then
+            echo "could not switch back to $BRANCH" >>"$RUN_DIR/promote.log"
+            [ "$PROMOTE_RC" -eq 0 ] && PROMOTE_RC=1
+        fi
+        if [ "$PROMOTE_RC" -eq 0 ]; then
+            step_line "promote to $PROMOTE_TO" "ok" "$((SECONDS - promote_start))"
+        else
+            step_line "promote to $PROMOTE_TO" "FAILED" "$((SECONDS - promote_start))"
+            FAILED_STEPS+=("promote to $PROMOTE_TO")
+            VERDICT="FAIL"
+            SUBJECT="[pyoomph nightly] $BRANCH ${REMOTE_SHA:0:12} FAILED: $(IFS=', '; echo "${FAILED_STEPS[*]}")"
+        fi
+    fi
+fi
+
 say "pyoomph nightly on $(hostname) -- $VERDICT"
 say ""
 say "branch    : $BRANCH"
@@ -1158,6 +1244,9 @@ fi
 if [ "$VERDICT" = "PASS" ]; then
     say ""
     [ -n "$PYTEST_SUMMARY" ] && say "pytest: $PYTEST_SUMMARY"
+    if [ "$PROMOTE_RC" = "0" ]; then
+        say "Promoted: ${REMOTE_SHA:0:12} merged into $PROMOTE_TO and pushed.${PROMOTE_NOTE:+ ($PROMOTE_NOTE)}"
+    fi
     if [ -n "$MPI_TUTORIALS_SKIPPED" ]; then
         say "Tutorial pipeline: all scripts ran serially; the mpirun pass did not run."
     else
@@ -1168,6 +1257,13 @@ if [ "$VERDICT" = "PASS" ]; then
     fi
     say "(preCICE runs and the interactive GUI tutorial scripts still need a manual check.)"
 else
+    if [ -n "$PROMOTE_RC" ] && [ "$PROMOTE_RC" -ne 0 ]; then
+        say ""
+        say "PROMOTION TO $PROMOTE_TO FAILED -- everything was tested and green, but $PROMOTE_TO was not"
+        say "updated. Fix the cause, then rerun with --force (the commit is already recorded as tested)."
+        say "======================================================================================="
+        quote_log "$RUN_DIR/promote.log" "promote"
+    fi
     if [ "$BUILD_RC" -ne 0 ]; then
         say ""
         say "BUILD FAILED"
