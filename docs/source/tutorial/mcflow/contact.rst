@@ -93,3 +93,67 @@ The Kwok-Neumann contact line model was developed semi-empirically by measuring 
 .. math:: \cos\left(\theta_\text{eq}\right)=-1+2\sqrt{\frac{\sigma_\text{sg}^0}{\sigma}}\exp\left(-\beta\left(\sigma_\text{sg}^0-\sigma\right)^2 \right)
 
 where the coefficient :math:`\beta` (set via ``beta`` in the constructor) defaults to the value of Kwok and Neumann, :math:`\beta=124.7 \:\mathrm{m^4}/\mathrm{J^2}`. The solid-gas surface tension :math:`\sigma_\text{sg}^0` can be set by ``sigma_sg_0`` via the constructor. If not set, it will be calculated so that the initial contact angle is in equilibrium given the initial surface tension. Since the :py:class:`~pyoomph.equations.contact_angle.KwokNeumannContactLine` inherits from the :py:class:`~pyoomph.equations.contact_angle.StickSlipContactLine`, also the ``cl_speed_scale`` can be set and the stick-slip methods are available.
+
+.. _secmcflowwedgestickslip:
+
+Example: Stick-slip motion of a liquid wedge
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+To see the contact line models in action without the overhead of a full droplet, we zoom into the vicinity of a contact line. Close to the contact line, any liquid-gas interface looks like a wedge with opening angle :math:`\theta`. We therefore consider a planar liquid wedge of size :math:`L=0.5\:\mathrm{mm}`, filled with water, with the contact line at the origin and the substrate along the negative :math:`x`-axis. The gas phase is not resolved. The wedge is the inner region of a larger meniscus, which is moved over the substrate with a prescribed speed :math:`U(t)`. Far away from the contact line, the flow is hence given by the classical solution of :cite:`HuhScriven1971` for a wedge flow. In the frame co-moving with the macroscopic wedge, the substrate moves with radial velocity :math:`U` along :math:`\varphi=0`, while the free surface at :math:`\varphi=\theta` is stress-free. With polar coordinates :math:`(r,\varphi)` centered at the apex of the far-field wedge, the stream function reads
+
+.. math:: :label: eqmcflowhuhscriven
+
+   \begin{aligned}
+   \Psi&=r\left(a\sin\varphi+c\,\varphi\sin\varphi+d\,\varphi\cos\varphi\right)\quad\text{with}\\
+   a&=\frac{U\theta}{\theta-\sin\theta\cos\theta}\,,\quad c=-\frac{U\sin^2\theta}{\theta-\sin\theta\cos\theta}\,,\quad d=-\frac{U\sin\theta\cos\theta}{\theta-\sin\theta\cos\theta}
+   \end{aligned}
+
+and the velocity components are :math:`u_r=\partial_\varphi\Psi/r` and :math:`u_\varphi=-\partial_r \Psi`. To obtain the velocity in the frame of the substrate, we just have to add the motion of the wedge, i.e. :math:`U\vec{e}_x`:
+
+.. literalinclude:: wedge_stick_slip.py
+   :language: python
+   :start-at: def huh_scriven_velocity(U, theta, apex_x):
+   :end-at: return u_r * e_r + u_phi * e_phi + U * vector(1, 0)
+
+The mesh is a simple triangle, which is refined towards the contact line:
+
+.. literalinclude:: wedge_stick_slip.py
+   :language: python
+   :start-at: class WedgeMesh(GmshTemplate):
+   :end-at: self.plane_surface("free_surface", "far_field", "substrate", name="liquid")
+
+We let the far field oscillate with :math:`U(t)=U_0\sin(2\pi t/T)` and use a :py:class:`~pyoomph.equations.contact_angle.StickSlipContactLine` with equilibrium contact angle :math:`\theta_\text{eq}=60\:\mathrm{^\circ}`, which is also the opening angle of the far-field wedge. The four threshold angles are set to :math:`\theta_\text{eq}\mp 4\:\mathrm{^\circ}` for unpinning and :math:`\theta_\text{eq}\mp 2\:\mathrm{^\circ}` for pinning in the receding and advancing direction, respectively. The contact line is pinned initially:
+
+.. literalinclude:: wedge_stick_slip.py
+   :language: python
+   :start-at: class WedgeStickSlipProblem(Problem):
+   :end-at: return self.U_amplitude * self.period / (2 * pi) * (1 - cos(2 * pi * var("time") / self.period))
+
+In the :py:meth:`~pyoomph.generic.problem.Problem.define_problem` method, we combine the :py:func:`~pyoomph.equations.multi_component.CompositionFlowEquations` with a moving mesh. The substrate is impermeable and has a slip length, which is required so that the :py:class:`~pyoomph.equations.contact_angle.DynamicContactLineEquations` can act on the velocity along the wall tangent. The far boundary is shifted rigidly with the displacement :math:`X_\infty(t)=\int_0^t U\,\mathrm{d}t'`, including the end of the free surface, which hence stays at the far-field wedge angle. Here, the velocity :math:numref:`eqmcflowhuhscriven` is imposed. Since there is no gas phase, we deactivate the mass transfer of the :py:class:`~pyoomph.equations.multi_component.MultiComponentNavierStokesInterface`. The :py:class:`~pyoomph.equations.contact_angle.DynamicContactLineEquations` are added to the end of the free surface at the substrate. With ``with_observables=True``, they provide e.g. the contact angle and the contact line position, to which we also add the indicator :math:`\psi` of the stick-slip model:
+
+.. literalinclude:: wedge_stick_slip.py
+   :language: python
+   :start-at: def define_problem(self):
+   :end-at: self.add_equations(eqs @ "liquid")
+
+The results are shown in :numref:`figmcflowwedgestickslip`. In the frame co-moving with the contact line, the flow is the typical rolling motion of the Huh-Scriven solution, i.e. liquid is transported along the free surface towards the contact line and leaves along the substrate. Initially, the contact line is pinned and the advancing far field steepens the contact angle, until it exceeds :math:`\theta^\text{adv}_\text{unpin}`. Then, the contact line moves, following the relation :math:numref:`eqmcflowclmovespeed`, i.e. :math:`\theta` is above :math:`\theta_\text{eq}` by :math:`U_\text{cl}/U_\text{cl}^0`. Once the far field decelerates, the contact angle decreases, until it falls below :math:`\theta^\text{adv}_\text{pin}`, where the contact line pins again. The receding far field now decreases the contact angle further, until it falls below :math:`\theta^\text{rec}_\text{unpin}`, where the contact line starts to recede, until it pins again once the contact angle rises above :math:`\theta^\text{rec}_\text{pin}` due to the decelerating far field.
+
+..  figure:: wedge_stick_slip.*
+	:name: figmcflowwedgestickslip
+	:align: center
+	:alt: Stick-slip motion of the contact line of a liquid wedge
+	:class: with-shadow
+	:width: 100%
+
+	Stick-slip motion of a liquid wedge with an oscillating far field. (left) streamlines and magnitude of the velocity in the frame co-moving with the contact line, during the advancing motion at :math:`t=10\:\mathrm{s}`. (middle) position of the contact line and of the far-field wedge. (right) contact angle with the threshold angles of the stick-slip model. Pinned phases are shaded in gray, the dashed red line marks the time of the snapshot.
+
+
+.. only:: html
+
+	.. container:: downloadbutton
+
+		Full code available in the
+
+		:download:`pyoomph example bundle <../tutorial_example_scripts.zip>`
+
+		``Multicomponent_Flow/wedge_stick_slip.py``

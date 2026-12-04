@@ -152,7 +152,7 @@ class UnpinnedContactLine(GenericContactLineModel):
         super(UnpinnedContactLine, self).__init__()
         self.theta_eq=theta_eq
         self.cl_speed_scale=cl_speed_scale
-        self.cl_speed_exponent=1 # set to 3 for Cox-Voinov
+        self.cl_speed_exponent=cl_speed_exponent # set to 3 for Cox-Voinov
 
     def get_unpinned_motion_velocity_expression(self,dyncl:"DynamicContactLineEquations | None",theta_act_for_popov:ExpressionNumOrNone=None) -> Expression:
         """
@@ -458,12 +458,16 @@ class StickSlipContactLine(UnpinnedContactLine):
 
         pin_when = subexpression(pin_when)
         unpin_when = subexpression(unpin_when)
-        as_it_is_when = subexpression(1 - maximum(pin_when, unpin_when)+minimum(pin_when, unpin_when))
-
-        dynamics = pin_value * pin_when + unpin_value * unpin_when + as_it_is_when * as_it_is_value
+        # Pin and unpin conditions can hold at the same time, e.g. when advancing beyond the advancing unpin angle,
+        # the angle is also growing above the receding pin angle. Unpinning wins then: the angle has left the
+        # hysteresis window. Written as a blend, so that the indicator stays in [0,1] also with smoothed heavisides.
+        dynamics = unpin_value * unpin_when + (1 - unpin_when) * (pin_value * pin_when + (1 - pin_when) * as_it_is_value)
         dynamics = subexpression(dynamics)
         if dyncl is not None:
             dyncl.add_residual(weak(up - dynamics, up_test, coordsys=cartesian))
+            # The override flag is not solved for, but set by pin()/unpin(). As a Dirichlet condition, it is also
+            # known to the Jacobian structure check that its empty row is intended.
+            dyncl.set_Dirichlet_condition(dyncl.override_dynamics_name, True)
             if self._initial_pin_info is not None:
                 dyncl.set_initial_condition(dyncl.unpinned_indicator_name, self._initial_pin_info[0], True)
                 dyncl.set_initial_condition(dyncl.override_dynamics_name, self._initial_pin_info[1], True)
@@ -478,13 +482,6 @@ class StickSlipContactLine(UnpinnedContactLine):
     def define_residuals(self,dyncl:"DynamicContactLineEquations"):
         super(StickSlipContactLine, self).define_residuals(dyncl)
         self.define_stick_slip_dynamics_residuals(dyncl)
-
-    def before_assigning_equations_postorder(self,dyncl:"DynamicContactLineEquations",mesh:InterfaceMesh):
-        oc_index = mesh.has_interface_dof_id(dyncl.override_dynamics_name)
-        for n in mesh.nodes():
-            oc_ind = n.additional_value_index(oc_index)
-            n.pin(oc_ind)
-            #n.set_value(unpinned_ind, pinval)
 
     def _handle_pin_unpin(self,upval:int,forced:bool):
         forcval=0 if not forced else (1 if upval==0 else -1)
@@ -529,7 +526,7 @@ class StickSlipContactLine(UnpinnedContactLine):
             forced: Force the contact line to be unpinned. Default is False.
         """
         if self._dyn_cl_equation is None:
-            self._initial_pin_info=[0,1 if forced else 0]
+            self._initial_pin_info=[1,1 if forced else 0]
         else:
             self._handle_pin_unpin(1,forced)
 
