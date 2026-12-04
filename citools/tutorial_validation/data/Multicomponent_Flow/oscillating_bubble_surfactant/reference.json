@@ -1,0 +1,26 @@
+{
+ "_about": "Reference numbers for Multicomponent_Flow/oscillating_bubble_surfactant.py, regenerated with citools/test_all_tutorial_scripts.py --update-validation. What is checked, and why each tolerance is what it is, lives in citools/tutorial_validation/specs.py.",
+ "evolution:dilatational_modulus.txt": {
+  "abscissa": "f",
+  "columns": [
+   "abs(E)",
+   "arg(E)",
+   "abs(E_theory)",
+   "arg(E_theory)"
+  ],
+  "file": "oscillating_bubble_surfactant/dilatational_modulus.txt",
+  "kind": "evolution",
+  "match": "rows",
+  "nrows": 7,
+  "row_indices": [0, 1, 2, 3, 4, 5, 6],
+  "rows": [
+   [10000.0, 0.028892631711574256, 0.04253526928033734, 0.028888759165868357, 0.04258017801842942],
+   [3000.0, 0.02790432005696197, 0.10407651425669599, 0.027903473277218278, 0.10411851616985286],
+   [1000.0, 0.025647484827289777, 0.20438446973953941, 0.025648144826211017, 0.20441063601531645],
+   [300.0, 0.021100267735098856, 0.3645260604185939, 0.021099500484411456, 0.36457894956793335],
+   [100.0, 0.015542159606960346, 0.5431202036551174, 0.015538337608672174, 0.5432544949775143],
+   [30.0, 0.009485095716191515, 0.7530318228410655, 0.009480083597944014, 0.7532357080094129],
+   [10.0, 0.0052188835883092664, 0.9420630273801878, 0.005214908668621109, 0.9422958047593665]
+  ]
+ }
+}

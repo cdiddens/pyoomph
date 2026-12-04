@@ -159,7 +159,7 @@ class HenryIsotherm(SurfactantIsotherm):
 class LangmuirIsotherm(SurfactantIsotherm):
     """
     Langmuir isotherm for surfactant adsorption.
-    The surface pressure reads :math:`-RT\\Gamma_\\infty\\log(1-\\Gamma/\\Gamma_\\infty)`, the adsorption rate is :math:`k_\\mathrm{ads}C(\\Gamma-\\Gamma_\\infty)/\\Gamma_\\infty` and the desorption rate is :math:`k_\\mathrm{des}\\Gamma`. The equilibrium is given by :math:`\\Gamma=\\Gamma_\\infty KC/(1+KC)`.
+    The surface pressure reads :math:`-RT\\Gamma_\\infty\\log(1-\\Gamma/\\Gamma_\\infty)`, the adsorption rate is :math:`k_\\mathrm{ads}C(\\Gamma_\\infty-\\Gamma)/\\Gamma_\\infty` and the desorption rate is :math:`k_\\mathrm{des}\\Gamma`. The equilibrium is given by :math:`\\Gamma=\\Gamma_\\infty KC/(\\Gamma_\\infty+KC)` with :math:`K=k_\\mathrm{ads}/k_\\mathrm{des}`.
     
     Args:
         surfactant_name: Name of the surfactant
@@ -199,7 +199,7 @@ class LangmuirIsotherm(SurfactantIsotherm):
 class VolmerIsotherm(SurfactantIsotherm):
     """
     Volmer isotherm for surfactant adsorption.
-    The surface pressure reads :math:`RT\\Gamma_\\infty/(1-\\Gamma/\\Gamma_\\infty)`, the adsorption rate is :math:`k_\\mathrm{ads}C(\\Gamma-\\Gamma_\\infty)/\\Gamma_\\infty` and the desorption rate is :math:`k_\\mathrm{des}\\Gamma\\exp(\\Gamma/(\\Gamma_\\infty-\\Gamma))`. .
+    The surface pressure reads :math:`RT\\Gamma/(1-\\Gamma/\\Gamma_\\infty)`, the adsorption rate is :math:`k_\\mathrm{ads}C(\\Gamma_\\infty-\\Gamma)/\\Gamma_\\infty` and the desorption rate is :math:`k_\\mathrm{des}\\Gamma\\exp(\\Gamma/(\\Gamma_\\infty-\\Gamma))`. .
     
     Args:
         surfactant_name: Name of the surfactant
@@ -232,7 +232,7 @@ class VolmerIsotherm(SurfactantIsotherm):
 class FrumkinIsotherm(SurfactantIsotherm):
     """
     Frumkin isotherm for surfactant adsorption.
-    The surface pressure reads :math:`-RT\\Gamma_\\infty\\log(1-\\Gamma/\\Gamma_\\infty)`, the adsorption rate is :math:`k_\\mathrm{ads}C(\\Gamma-\\Gamma_\\infty)/\\Gamma_\\infty` and the desorption rate is :math:`k_\\mathrm{des}\\Gamma\\exp(\\beta\\Gamma/(\\Gamma_\\infty-\\Gamma))`. .
+    The surface pressure reads :math:`-RT\\Gamma_\\infty\\log(1-\\Gamma/\\Gamma_\\infty)`, the adsorption rate is :math:`k_\\mathrm{ads}C(\\Gamma_\\infty-\\Gamma)/\\Gamma_\\infty` and the desorption rate is :math:`k_\\mathrm{des}\\Gamma\\exp(-\\beta\\Gamma/(RT))`. .
     
     Args:
         surfactant_name: Name of the surfactant
@@ -268,7 +268,7 @@ class FrumkinIsotherm(SurfactantIsotherm):
 class VanDerWaalsIsotherm(SurfactantIsotherm):
     """
     Van der Waals isotherm for surfactant adsorption.
-    The surface pressure reads :math:`RT\\Gamma_\\infty/(1-\\Gamma/\\Gamma_\\infty)-\\beta\\Gamma^2/2`, the adsorption rate is :math:`k_\\mathrm{ads}C(\\Gamma-\\Gamma_\\infty)/\\Gamma_\\infty` and the desorption rate is :math:`k_\\mathrm{des}\\Gamma\\exp(\\Gamma/(\\Gamma_\\infty-\\Gamma)-\\beta\\Gamma/(RT))`.
+    The surface pressure reads :math:`RT\\Gamma/(1-\\Gamma/\\Gamma_\\infty)-\\beta\\Gamma^2/2`, the adsorption rate is :math:`k_\\mathrm{ads}C(\\Gamma_\\infty-\\Gamma)/\\Gamma_\\infty` and the desorption rate is :math:`k_\\mathrm{des}\\Gamma\\exp(\\Gamma/(\\Gamma_\\infty-\\Gamma)-\\beta\\Gamma/(RT))`.
     
     Args:
         surfactant_name: Name of the surfactant

@@ -10,3 +10,4 @@ As opposed to normal mixture components, surfactants are allowed to have an exce
    surfact/insoluble.rst
    surfact/define.rst
    surfact/soluble.rst
+   surfact/oscillating_bubble.rst

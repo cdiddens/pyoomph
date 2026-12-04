@@ -1604,6 +1604,16 @@ VALIDATION: "dict[str,list]" = {
       # condition, and a regression that collapsed one onto the other would show up here.
       Stdout(r"(?m)^\(([-\d.eE+]+)\)\*second\*\*\(-2\)\*kilogram$"),
   ],
+  "Multicomponent_Flow/oscillating_bubble.py": [
+      # Clean bubble driven by the far-field pressure. The file holds the simulated radius next to
+      # the Rayleigh-Plesset radius solved by scipy, so both the FEM and the reference are checked.
+      Evolution("compare_rayleigh_plesset.txt"),
+  ],
+  "Multicomponent_Flow/oscillating_bubble_surfactant.py": [
+      # Frequency sweep of the complex dilatational modulus, one row per frequency, with the linear
+      # theory alongside. The simulated columns agree with the theory to about 0.1 %.
+      Evolution("dilatational_modulus.txt", match="rows", reason="the first column does not grow"),
+  ],
   "Multicomponent_Flow/marangoni_instability.py": [
       # Solutal Marangoni instability. The initial perturbation is a DeterministicRandomField with a
       # seed= passed, which is what makes this script checkable at all: it is the one random initial
