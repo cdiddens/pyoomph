@@ -184,8 +184,8 @@ def atan2(y:ExpressionOrNum,x:ExpressionOrNum) -> Expression:
 
 	Unlike atan(y/x), this resolves the quadrant from the signs of both arguments and stays finite at x=0.
 
-	Both arguments must be dimensionless - a common unit is not divided out automatically, so pass e.g.
-	``atan2(y/(1*meter),x/(1*meter))`` rather than ``atan2(y,x)`` for dimensional coordinates.
+	Both arguments must agree in units, e.g. ``atan2(y,x)`` with two dimensional coordinates is fine, since the
+	common unit cancels. A plain 0 is accepted irrespective of the unit of the other argument.
 
 	Parameters:
 		y (ExpressionOrNum): First argument, expression or number.

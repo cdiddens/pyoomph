@@ -683,11 +683,13 @@ namespace pyoomph
 					factor *= sfactor;
 					rest *= subexpression(srest);
 				}
-				else if (is_ex_the_function(cl, expressions::maximum) || is_ex_the_function(cl, expressions::minimum) || is_ex_the_function(cl, expressions::absolute) || is_ex_the_function(cl, expressions::heaviside) || is_ex_the_function(cl, expressions::signum))
+				else if (is_ex_the_function(cl, expressions::maximum) || is_ex_the_function(cl, expressions::minimum) || is_ex_the_function(cl, expressions::absolute) || is_ex_the_function(cl, expressions::heaviside) || is_ex_the_function(cl, expressions::signum) || is_ex_the_function(cl, GiNaC::atan2))
 				{
 					// These functions require all arguments to share the same units (min/max/abs are only meaningful when
 					// comparing/measuring quantities of the same dimension); heaviside/signum are dimensionless results, so
-					// their argument's factor/units are absorbed into "rest" rather than propagated to the outer factor/units
+					// their argument's factor/units are absorbed into "rest" rather than propagated to the outer factor/units.
+					// atan2(y,x) is dimensionless as well, and invariant under scaling both arguments by the same positive
+					// factor, so a common unit and the (positive) dominant factor can be divided out of both arguments.
 					std::vector<GiNaC::ex> args(cl.nops());
 					for (unsigned int i = 0; i < cl.nops(); i++)
 					{
@@ -745,6 +747,10 @@ namespace pyoomph
 					if (is_ex_the_function(cl, expressions::heaviside))
 					{
 						rest *= pyoomph::expressions::heaviside(rest_args[0]);
+					}
+					else if (is_ex_the_function(cl, GiNaC::atan2))
+					{
+						rest *= GiNaC::atan2(rest_args[0], rest_args[1]);
 					}
 					else if (is_ex_the_function(cl, expressions::signum))
 					{
@@ -2505,10 +2511,11 @@ namespace pyoomph
 				// power to X^(-2.0) IN PLACE, and the cache then hands back the inexact number too.
 				// An inexact whole-number exponent is not cosmetic: power::real_part() takes its
 				// integer-binomial branch only for exponent.info(integer), which an inexact -2.0 is
-				// not, so it falls through to the polar form and puts the (dimensional) basis inside
-				// an atan2, where the unit analysis cannot separate the units - the evaporating
-				// droplet died in add_residual with "the added residual contribution is not
-				// dimensionless" on exactly this. Same reasoning as ReplaceFieldsToNonDimFields and
+				// not, so it falls through to the polar form, which wraps the (dimensional, real) basis
+				// into an abs() and an atan2(Im,Re) instead of keeping the plain power. Before the unit
+				// analysis accepted atan2 arguments of a common unit, the evaporating droplet died in
+				// add_residual with "the added residual contribution is not dimensionless" on exactly
+				// this; now it is just a needless detour. Same reasoning as ReplaceFieldsToNonDimFields and
 				// SubexpressionMasker, both of which already refuse to cache a number.
 				if (GiNaC::is_a<GiNaC::numeric>(inp))
 					return inp;
