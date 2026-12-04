@@ -82,7 +82,11 @@ class SuperLUSerial(GenericLinearSystemSolver):
 	# helper is never consulted.
 	def __init__(self,problem:"Problem",useUmfpack:bool=False):
 		super().__init__(problem)
-		scipy.sparse.linalg.use_solver(useUmfpack=useUmfpack) #type:ignore
+		# Kept as a plain attribute only. This used to call scipy.sparse.linalg.use_solver(useUmfpack=...),
+		# which never influenced this class (solve_serial factorises with splu either way) but flipped a
+		# process-wide scipy default: every later bare spsolve() - bifurcation_tools uses several - then
+		# demanded scikits.umfpack and raised "Scikits.umfpack not installed" where that is absent.
+		self.useUmfpack=useUmfpack
 
 	def get_determinant_sign(self)->int | None:
 		"""From the factorisation the last solve already computed, so this costs nothing.
@@ -162,6 +166,7 @@ class SuperLUSerial(GenericLinearSystemSolver):
 
 @GenericLinearSystemSolver.register_solver()
 class UMFPACKSerial(SuperLUSerial):
+	"""Historical name: factorises with SuperLU (splu) exactly like "superlu"; it does not call UMFPACK."""
 	idname="umfpack"
 	def __init__(self,problem:"Problem"):
 		super().__init__(problem=problem,useUmfpack=True) #type:ignore

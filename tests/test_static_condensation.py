@@ -218,8 +218,7 @@ def _deterministic_solver(p):
     elimination rather than about the factorisation.
 
     scipy's SuperLU rather than "umfpack": scipy is a hard dependency, so this is available everywhere,
-    and pyoomph's "umfpack" backend factorises with splu (SuperLU) in any case -- it only flips scipy's
-    global use_umfpack flag, which then affects spsolve() elsewhere in the process."""
+    and pyoomph's "umfpack" backend factorises with splu (SuperLU) in any case."""
     p.set_linear_solver("superlu")
 
 
@@ -672,9 +671,8 @@ def test_condensed_system_is_the_schur_complement(interface):
 
     # dx-equivalence: what the two systems hand back to the Newton step must agree, on the retained dofs
     # directly and on the eliminated ones after the reconstruction dx_L = y - X dx_E.
-    # use_umfpack=False explicitly: scipy's global flag is process-wide and pyoomph's "umfpack" backend
-    # flips it on, so a test run that touched that backend would otherwise send this through a package
-    # that may not be installed at all.
+    # use_umfpack=False explicitly: scipy's default is a process-wide flag that anything in the run may
+    # have set (pyoomph's "umfpack" backend used to), and UMFPACK may not be installed at all.
     from scipy.sparse.linalg import spsolve
     dx = spsolve(J.tocsc(), r, use_umfpack=False)
     dxc = spsolve(Jc.tocsc(), rc, use_umfpack=False)
