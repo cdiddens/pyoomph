@@ -29,12 +29,7 @@ with liquid density :math:`\rho` and viscosity :math:`\mu`. The far-field pressu
 
 with the bubble volume :math:`V=4\pi R^3/3` and the polytropic exponent :math:`\kappa`. Initially, the bubble is at rest with radius :math:`R_0`, so that :math:`p_\text{gas,0}=p_0+2\sigma/R_0`.
 
-In pyoomph, we do not resolve the gas, but only consider the liquid in the region :math:`R(t)\leq r\leq R_\text{out}` in the ``"radialsymmetric"`` coordinate system. Close to the bubble, we will later on need a fine resolution to capture the thin diffusive boundary layer of the dissolved surfactant. Therefore, we create a mesh where the size of the elements grows geometrically:
-
-.. literalinclude:: oscillating_bubble.py
-   :language: python
-   :start-at: class GradedLineMesh(MeshTemplate):
-   :end-at: self.add_facet_to_boundary("far_field", [nodes[-1]])
+In pyoomph, we do not resolve the gas, but only consider the liquid in the region :math:`R(t)\leq r\leq R_\text{out}` in the ``"radialsymmetric"`` coordinate system. Close to the bubble, we will later on need a fine resolution to capture the thin diffusive boundary layer of the dissolved surfactant. Therefore, the elements next to the interface will be refined by :py:class:`~pyoomph.equations.generic.RefineToLevel`.
 
 The gas in the bubble is represented by an :py:class:`~pyoomph.generic.codegen.ODEEquations` class for the bubble volume :math:`V` and the gas pressure :math:`p_\text{gas}`. The latter is directly given by :math:numref:`eqmcflowpolytropic`. The volume, in turn, must be calculated from the position of the interface. Here, this is trivially :math:`4\pi R^3/3`, but for a general shape, it can be calculated by the divergence theorem, i.e. :math:`V=\frac{1}{3}\int_V\nabla\cdot\vec{x}\,\mathrm{d}V=\frac{1}{3}\int_S\vec{x}\cdot\vec{n}_\text{bubble}\,\mathrm{d}S`. Hence, the ODE just adds :math:`V` to its residual and the interface will add the integral later on:
 

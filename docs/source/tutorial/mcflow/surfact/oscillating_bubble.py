@@ -35,40 +35,16 @@ from pyoomph.materials import *
 import pyoomph.materials.default_materials
 
 
-# A 1d mesh from Rin to Rout, where the element size grows geometrically, starting with h0 at Rin
-class GradedLineMesh(MeshTemplate):
-    def __init__(self, Rin: ExpressionOrNum, Rout: ExpressionOrNum, N: int, h0: ExpressionOrNum):
-        super().__init__()
-        self.Rin, self.Rout, self.N, self.h0 = Rin, Rout, N, h0
-
-    def define_geometry(self):
-        Rin, Rout, h0 = self.nondim_size(self.Rin), self.nondim_size(self.Rout), self.nondim_size(self.h0)
-        # Find the growth factor q by bisection, so that h0*(1+q+q^2+...+q^(N-1))=Rout-Rin
-        q, qmin, qmax = 1, 1, 2
-        while h0 * (qmax ** self.N - 1) / (qmax - 1) < Rout - Rin:
-            qmax *= 2
-        for _ in range(100):
-            q = (qmin + qmax) / 2
-            qmin, qmax = (q, qmax) if h0 * (q ** self.N - 1) / (q - 1) < Rout - Rin else (qmin, q)
-        positions = [Rin + h0 * (q ** i - 1) / (q - 1) for i in range(self.N)] + [Rout]
-        liquid = self.new_domain("liquid")
-        nodes = [self.add_node_unique(r) for r in positions]
-        for n0, n1 in zip(nodes[:-1], nodes[1:]):
-            liquid.add_line_1d_C1(n0, n1)
-        self.add_facet_to_boundary("interface", [nodes[0]])
-        self.add_facet_to_boundary("far_field", [nodes[-1]])
-
-
 # The gas in the bubble: Its volume V is obtained from the interface position (see below),
 # the gas pressure follows from the polytropic relation p_gas*V^kappa=p_gas0*V0^kappa
 class BubbleGas(ODEEquations):
-    def __init__(self, p_gas0: ExpressionOrNum, V0: ExpressionOrNum, kappa: ExpressionOrNum):
+    def __init__(self, p_gas0, V0, kappa):
         super().__init__()
         self.p_gas0, self.V0, self.kappa = p_gas0, V0, kappa
 
     def define_fields(self):
-        self.define_ode_variable("V", testscale=1 / scale_factor("V"))
-        self.define_ode_variable("p_gas", testscale=1 / scale_factor("p_gas"))
+        self.define_ode_variable("V", scale=scale_factor("spatial") ** 3, testscale=1 / scale_factor("spatial") ** 3)
+        self.define_ode_variable("p_gas", scale=scale_factor("pressure"), testscale=1 / scale_factor("pressure"))
 
     def define_residuals(self):
         V, Vtest = var_and_test("V")
@@ -82,7 +58,7 @@ class BubbleGas(ODEEquations):
 class RadialFarField(InterfaceEquations):
     required_parent_type = NavierStokesEquations
 
-    def __init__(self, p_infty: ExpressionOrNum, mass_density: ExpressionOrNum, dynamic_viscosity: ExpressionOrNum):
+    def __init__(self, p_infty, mass_density, dynamic_viscosity):
         super().__init__()
         self.p_infty, self.rho, self.mu = p_infty, mass_density, dynamic_viscosity
 
@@ -103,18 +79,19 @@ class OscillatingBubbleProblem(Problem):
         self.temperature = 20 * celsius
         self.p_ambient = 1 * atm  # static far-field pressure
         self.kappa = 1.4  # polytropic exponent
-        self.liquid: AnyLiquidProperties = get_pure_liquid("water")
-        self.gas: AnyGasProperties = get_pure_gas("air")
-        self.surfactants: dict[str, ExpressionOrNum] = {}  # initial surface concentrations of the surfactants
+        self.liquid = get_pure_liquid("water")
+        self.gas = get_pure_gas("air")
+        self.surfactants = {}  # initial surface concentrations of the surfactants
         self.frequency = 200 * kilo * hertz  # reference driving frequency
         self.amplitude = 0.3  # relative amplitude of the far-field pressure oscillation
-        self.num_elements = 80
+        self.num_elements = 20
+        self.max_refinement_level = 6  # refine the elements close to the interface 6 times
         self.with_mesh_output = True
         # The frequency can be changed by a factor during the run. The oscillation phase starts again at t0 then
         self.frequency_factor = self.define_global_parameter(frequency_factor=1)
         self.t0 = self.define_global_parameter(t0=0)
 
-    def get_interface_properties(self) -> AnyFluidFluidInterface:
+    def get_interface_properties(self):
         return get_interface_properties(self.liquid, self.gas, surfactants=self.surfactants)
 
     def get_surface_tension_at_initial_condition(self):
@@ -139,17 +116,18 @@ class OscillatingBubbleProblem(Problem):
         phase = 2 * pi * self.frequency_factor * (var("time") / T - self.t0)
         p_infty = self.p_ambient * (1 - self.amplitude * sin(phase))
 
-        self.set_scaling(spatial=self.R0, temporal=T, velocity=self.R0 / T, pressure=self.p_ambient,
-                         V=V0, p_gas=self.p_ambient, mass_density=rho)
+        self.set_scaling(spatial=self.R0, temporal=T, velocity=self.R0 / T, pressure=self.p_ambient, mass_density=rho)
         self.liquid.set_reference_scaling_to_problem(self, temperature=self.temperature)
         if len(self.surfactants) > 0:
             self.set_scaling(surface_concentration=max(self.surfactants.values()))
 
-        self += GradedLineMesh(self.R0, self.Rout, self.num_elements, h0=self.R0 / 2000)
+        self += LineMesh(N=self.num_elements, size=self.Rout - self.R0, minimum=self.R0, name="liquid",
+                         left_name="interface", right_name="far_field")
 
         # Liquid flow and potentially the transport of dissolved surfactants, on a moving mesh
         eqs = CompositionFlowEquations(self.liquid, compo_space="C2")
         eqs += LaplaceSmoothedMesh()
+        eqs += RefineToLevel() @ "interface"  # fine resolution of the boundary layers at the interface
         eqs += InitialCondition(pressure=self.p_ambient)
         # The interface is a free surface, pushed by the gas pressure and transporting the surfactants
         p_gas = var("p_gas", domain="bubble")
