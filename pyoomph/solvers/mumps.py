@@ -36,9 +36,9 @@ on every solve. This module talks to dmumps/zmumps directly instead, through the
 Two backends are registered, both named "mumps" (the linear and eigen registries are separate, so the
 name can serve both, exactly as "pardiso" already does):
 
-* :class:`MumpsLinearSolver` - serial, or natively distributed under MPI (MUMPS ICNTL(18)=3, each
-  rank supplying its own row block), including the sparsity-pattern reuse that lets a transient run
-  pay for the ordering once;
+* :class:`MumpsLinearSolver` - serial, or parallel under MPI (every rank takes part in the
+  factorisation; the matrix is handed over centralized on rank 0 by default, or distributed, ICNTL(18)=3,
+  on request), including the sparsity-pattern reuse that lets a transient run pay for the ordering once;
 * :class:`MumpsSpectraEigenSolver` - pyoomph's existing Spectra Arnoldi driver with MUMPS supplying
   the shift-and-invert factorisation, in real *and* complex arithmetic.
 
@@ -168,11 +168,18 @@ def _factorize_growing_workspace(solver: Any, max_retries: int, quiet: bool,
 class MumpsLinearSolver(GenericLinearSystemSolver):
     """MUMPS as pyoomph's linear solver, serial or distributed.
 
-    Distributed for real, not gathered: under mpirun every rank hands MUMPS its own row block
-    (ICNTL(18)=3), so the factorisation itself is parallel. Only the right-hand side and the solution
-    are centralized on rank 0 - they are n doubles against a matrix with orders of magnitude more
-    entries, and MUMPS's distributed right-hand side (ICNTL(20)=10/11) is a refinement that can come
-    later without changing anything a caller sees.
+    Parallel for real: under mpirun every rank takes part in the factorisation. How the matrix reaches
+    MUMPS is a separate question, see :py:attr:`centralize_matrix_under_mpi`: by default the row blocks
+    are gathered on rank 0 and handed over centralized (ICNTL(18)=0), because only then does MUMPS apply
+    the maximum-transversal permutation and scaling of ICNTL(6). The right-hand side and the solution
+    are centralized on rank 0 either way - n doubles against a matrix with orders of magnitude more
+    entries.
+
+    ICNTL(6)=5 is set by default for unsymmetric factorisations. MUMPS's own default (7, automatic)
+    picked no permutation at all on a saddle-point system (Navier-Stokes with a free surface and a
+    contact line, wedge_stick_slip.py, n=7110): ~7600 delayed pivots, 1.2 GFlop and a workspace that had
+    to be grown to ICNTL(14)=160, against 0 delayed pivots, 0.18 GFlop and the default workspace with 5 -
+    five times faster. Override it through :py:attr:`icntl_override` like any other entry.
     """
 
     idname = "mumps"
@@ -191,6 +198,17 @@ class MumpsLinearSolver(GenericLinearSystemSolver):
         #: worth knowing about is ICNTL(14), the percentage by which MUMPS oversizes its working
         #: space (default 20): a factorisation that fails with INFOG(1) around -9 wants more.
         self.icntl_override: dict[int, int] = {}
+        #: Under mpirun, gather the row blocks on rank 0 and hand MUMPS a centralized matrix
+        #: (ICNTL(18)=0) instead of the distributed one (ICNTL(18)=3). The factorisation stays parallel
+        #: either way. The point is ICNTL(6): MUMPS ignores it for distributed input, and without the
+        #: permutation a saddle-point system delays nearly every pivot. On wedge_stick_slip.py with 4
+        #: ranks that is 0.33 s against 0.043 s per factorisation, plus the workspace failures.
+        #:
+        #: The cost is memory on rank 0: one copy of the matrix (12 bytes per nonzero), and MUMPS's
+        #: sequential analysis - its default - gathers the pattern there anyway. Set to False for a
+        #: matrix too large for one node's memory, or together with a parallel analysis (ICNTL(28)=2);
+        #: pivoting then gets no help from ICNTL(6), which is reported once.
+        self.centralize_matrix_under_mpi = True
         #: Reuse the analysis (JOB=1) whenever the sparsity pattern has not moved, running only the
         #: numerical factorisation (JOB=2). Set to False for an A/B measurement of what that is
         #: worth - it then builds a fresh instance every time, which is the only way to be sure
@@ -216,6 +234,7 @@ class MumpsLinearSolver(GenericLinearSystemSolver):
         self._active_sym: int = 0
         self._nthreads: int | None = None
         self._layout: Any = None  # the distributed row layout of the current factorisation
+        self._distributed_input_noted = False
 
     # ------------------------------------------------------------------ housekeeping
 
@@ -250,6 +269,8 @@ class MumpsLinearSolver(GenericLinearSystemSolver):
             s.set_icntl(33, 1)
         if self._nthreads:
             s.set_icntl(16, self._nthreads)
+        if sym == 0:
+            s.set_icntl(6, 5)  # see the class docstring; icntl_override below still wins
         for i, v in self.icntl_override.items():
             s.set_icntl(int(i), int(v))
         return s
@@ -450,10 +471,13 @@ class MumpsLinearSolver(GenericLinearSystemSolver):
                 self._solver = self._new_solver(sym, comm)
                 self._active_sym = sym
                 self._structure_id = 0
-            self._factorise_distributed(n, first_row, row_start, col_index, values)
-            # Built after the factorisation, from one allgather, and reused for the right-hand side
-            # and the solution below - they share the row split.
-            self._layout = mpi_row_layout(n, first_row, nrow_local, nnz_local)
+            # From one allgather, and used three times: to gather the matrix if it is handed over
+            # centralized, and for the right-hand side and the solution below - they share the row
+            # split. Stored only once the factorisation succeeded, so a failed one leaves no layout
+            # behind for a back-substitution to trust.
+            layout = mpi_row_layout(n, first_row, nrow_local, nnz_local)
+            self._factorise_distributed(n, first_row, row_start, col_index, values, layout)
+            self._layout = layout
         else:
             layout = self._layout
             # Replicated: oomph gates the back-substitution on the factorisation having been
@@ -472,8 +496,8 @@ class MumpsLinearSolver(GenericLinearSystemSolver):
                                        str(int(layout.vec_counts[rank])) + ", got " + str(len(b)) +
                                        "). Raised on every rank, because at least one saw it.")
             # ICNTL(20)=0 / ICNTL(21)=0, MUMPS's defaults: the right-hand side and the solution are
-            # dense and centralized on the host. The matrix - the part that actually costs - stays
-            # distributed; this moves n doubles.
+            # dense and centralized on the host; this moves n doubles. (Whether the matrix went in
+            # centralized or distributed is decided at the factorisation, centralize_matrix_under_mpi.)
             b_global = mpi_gather_vector(layout, b)
             # Every rank calls solve(): the MUMPS phases are collective. Only the host passes an
             # array, which is exactly what the empty-rhs case in the binding is for.
@@ -487,12 +511,34 @@ class MumpsLinearSolver(GenericLinearSystemSolver):
                                                  reduce_dot=True)
 
     def _factorise_distributed(self, n: int, first_row: int, row_start: NPIntArray,
-                               col_index: NPIntArray, values: NPFloatArray) -> None:
-        from ..generic.mpi import get_mpi_any
+                               col_index: NPIntArray, values: NPFloatArray, layout: Any) -> None:
+        from ..generic.mpi import get_mpi_any, get_mpi_rank, mpi_gather_csr_rows
         assert self._solver is not None
         structure_id = self.problem.jacobian_structure_id
-        unchanged = self._solver.set_matrix_csr_distributed(n, first_row, _as_int32(row_start),
-                                                            _as_int32(col_index), _as_f64(values))
+        if self.centralize_matrix_under_mpi:
+            # ICNTL(18)=0: MUMPS reads the matrix on the host only, so the other ranks hand over an
+            # empty one. They still take part in every phase - the factorisation stays parallel. Their
+            # pattern never changes, so whether a new analysis is needed is decided on rank 0 and
+            # spread by the allreduce below, exactly as for a distributed matrix.
+            gathered = mpi_gather_csr_rows(layout, values, col_index, row_start,
+                                           context="gathering the matrix onto rank 0 for MUMPS")
+            if get_mpi_rank() == 0:
+                assert gathered is not None
+                vals_g, cols_g, rs_g = gathered
+                unchanged = self._solver.set_matrix_csr(n, _as_int32(rs_g), _as_int32(cols_g), _as_f64(vals_g))
+                del gathered, vals_g, cols_g, rs_g  # set_matrix_csr keeps its own copy
+            else:
+                unchanged = self._solver.set_matrix_csr(n, numpy.zeros(n + 1, dtype=numpy.int32),
+                                                        numpy.zeros(0, dtype=numpy.int32),
+                                                        numpy.zeros(0, dtype=numpy.float64))
+        else:
+            if not self._distributed_input_noted and not self.problem.is_quiet() and get_mpi_rank() == 0:
+                print("NOTE: MUMPS gets a distributed matrix (centralize_matrix_under_mpi=False), so it "
+                      "ignores ICNTL(6): no maximum-transversal permutation or scaling, and a "
+                      "saddle-point system may delay most of its pivots. Reported once.")
+            self._distributed_input_noted = True
+            unchanged = self._solver.set_matrix_csr_distributed(n, first_row, _as_int32(row_start),
+                                                                _as_int32(col_index), _as_f64(values))
         if structure_id != 0 and structure_id == self._structure_id and not unchanged:
             self._report_structure_id_mismatch("the MUMPS analysis")
         # Collective, and this is the one place it genuinely has to be: the pattern is compared per
@@ -528,6 +574,8 @@ class MumpsInvOp(object):
         cls = pyoomph_mumps.solver_for_dtype(A.dtype)  # type:ignore
         self.mat = A
         self._solver = cls(sym=sym, comm_fortran=pyoomph_mumps.USE_COMM_WORLD, verbosity=verbosity)
+        if sym == 0:
+            self._solver.set_icntl(6, 5)  # as in MumpsLinearSolver; the override below still wins
         for i, v in (icntl_override or {}).items():
             self._solver.set_icntl(int(i), int(v))
         self._solver.set_matrix_csr(A.shape[0], _as_int32(A.indptr), _as_int32(A.indices),  # type:ignore
