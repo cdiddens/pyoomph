@@ -81,6 +81,9 @@ PYTEST_DETAIL_LINES=150
 TIMING_TOP=10   # how many scripts the timing section of the mail names; 0 switches the section off
 BRANCH="develop"
 PROMOTE_TO=""   # e.g. "main": merge a fully green commit into it and push; empty switches it off
+PUSHOVER_TOKEN=""   # Pushover application token and user key; both empty switches it off.
+PUSHOVER_USER=""    # Set them in the config file, never here: this file is in the repository.
+PUSHOVER_PRIORITY=0
 
 CONFIG="${PYOOMPH_NIGHTLY_CONF:-$HOME/.pyoomph_nightly.conf}"
 if [ -f "$CONFIG" ]; then
@@ -125,9 +128,36 @@ note() {
 # workstations have no working MTA, hence the SMTP path; but a machine that does have one
 # should not need credentials in a config file, hence the fallback.
 MAIL_TRANSPORT=""
+
+# A short phone notification next to the mail, through Pushover: the subject as title, and as
+# message the report's Steps table (or, for a report without one -- an abort -- its first lines)
+# plus where the full report is. Independent of MAIL_TO, so it also works on a host that cannot
+# send mail. A failure only ever ends up in nightly.log; it must not fail the run.
+send_pushover() {
+    local title="$1" bodyfile="$2" msg out
+    [ -n "$PUSHOVER_TOKEN" ] && [ -n "$PUSHOVER_USER" ] || return 0
+    msg="$(awk '/^Steps$/{on=1} on&&/^$/{exit} on' "$bodyfile" 2>/dev/null)"
+    [ -n "$msg" ] || msg="$(head -n 15 "$bodyfile" 2>/dev/null)"
+    msg="${msg:0:900}"$'\n'"report: $bodyfile"
+    if out="$(curl -sS --max-time 30 \
+                   --form-string "token=$PUSHOVER_TOKEN" \
+                   --form-string "user=$PUSHOVER_USER" \
+                   --form-string "title=${title:0:250}" \
+                   --form-string "message=$msg" \
+                   --form-string "priority=$PUSHOVER_PRIORITY" \
+                   --form-string "monospace=1" \
+                   https://api.pushover.net/1/messages.json 2>&1)" && [[ "$out" == *'"status":1'* ]]; then
+        note "pushover notification sent"
+    else
+        note "pushover notification FAILED: ${out:0:300}"
+    fi
+    return 0
+}
+
 send_mail() {
     local subject="$1" bodyfile="$2" rc out
     MAIL_TRANSPORT=""
+    send_pushover "$subject" "$bodyfile"
 
     # An empty MAIL_TO turns mail off. Worth having: on a host that cannot send at all --
     # networks commonly refuse direct delivery from their workstation ranges as a matter of

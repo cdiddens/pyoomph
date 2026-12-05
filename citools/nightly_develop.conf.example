@@ -181,6 +181,17 @@ SMTP_FORCE_IPV4=1
 # relay is not authorised to send for fails DMARC on arrival instead. --test-mail warns
 # about the mismatch.
 
+# ------------------------------------------------------------------ pushover ----
+
+# A short phone notification for every report (and every abort) through Pushover, independent
+# of MAIL_TO: the subject as title, the Steps table and the path of the full report as message.
+# Both empty switches it off. The token is an application token created at pushover.net for
+# nothing but this; keep it here, never in the script, which is in the repository.
+PUSHOVER_TOKEN=""
+PUSHOVER_USER=""
+# -2 to 2 as Pushover defines them; 1 bypasses the phone's quiet hours.
+PUSHOVER_PRIORITY=0
+
 # Number of lines of each failing log that is quoted in the mail body. The full logs stay
 # in LOG_DIR on the test machine.
 MAIL_LOG_TAIL=60
