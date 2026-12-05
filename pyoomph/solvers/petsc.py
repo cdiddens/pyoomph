@@ -171,6 +171,30 @@ class PETSCSolver(GenericLinearSystemSolver):
         # limit is never affected by this, whichever way it is set.
         self.raise_on_failed_solve=True
 
+        #: Under mpirun, whether to gather the system onto rank 0 and factorise it there with serial
+        #: MUMPS, instead of handing PETSc's distributed matrix to parallel MUMPS. Only for a plain
+        #: direct MUMPS solve (ksp preonly, pc lu/cholesky, factor package mumps). True/False force it;
+        #: None (default) decides from what MUMPS reports, see gather_mumps_delayed_pivot_fraction.
+        #:
+        #: Why: under MPI, PETSc always gives MUMPS a distributed matrix (ICNTL(18)=3), and MUMPS ignores
+        #: ICNTL(6) for distributed input. Most systems do not miss it - a Navier-Stokes cavity factorises
+        #: twice as fast distributed as gathered. Some do badly: wedge_stick_slip.py (free surface,
+        #: contact line, Lagrange multipliers) delayed ~5700 of 7110 pivots on 4 ranks, needed 1.3 GFlop
+        #: instead of 0.23 and a workspace grown to ICNTL(14)=320, at 0.35 s per solve - where serial
+        #: MUMPS on the gathered matrix, with ICNTL(6) in effect, needs 0.11 s. The assembly stays
+        #: parallel either way.
+        self.gather_mumps_to_root:bool | None=None
+        #: With gather_mumps_to_root=None: once a distributed MUMPS factorisation reports more delayed
+        #: pivots (INFOG(13)) than this fraction of the dofs, the following ones are gathered. INFOG is
+        #: global, so every rank switches together. The two cases above sit at ~0.8 and 0.
+        self.gather_mumps_delayed_pivot_fraction:float=0.1
+        #: With gather_mumps_to_root=None: never gather a system larger than this, whatever MUMPS
+        #: reports -- it has to fit, and be factorised, on one rank.
+        self.gather_mumps_to_root_max_ndof:int=200_000
+        self._gathered_mode:bool=False   # whether the current factorisation lives on rank 0 alone
+        self._mumps_wants_gather:bool=False   # set by _check_delayed_pivots
+        self._last_delayed_pivots:int=0
+
         # Whether the CURRENT KSP/PC were configured for a proven-symmetric matrix (see
         # _use_symmetric_factorisation_now). Tracked so a flip - a bifurcation tracker toggled -
         # rebuilds the KSP even when the sparsity pattern itself is reusable.
@@ -802,8 +826,74 @@ class PETSCSolver(GenericLinearSystemSolver):
             raise RuntimeError("Cannot handle Petsc mode " + str(op_flag) + " yet")
         return 0  # TODO: Return sign of Jacobian
 
+    def _gather_mumps_to_root_now(self,n:int)->bool:
+        """Whether this factorisation goes to rank 0 (see gather_mumps_to_root).
+
+        Decided from replicated data only -- the global n, the PETSc options, a setting, the custom
+        assembler state -- so every rank reaches the same answer without having to agree on it.
+        """
+        from ..generic.mpi import get_mpi_nproc
+        if get_mpi_nproc()<=1 or self.gather_mumps_to_root is False:
+            return False
+        if self.gather_mumps_to_root is None and (not self._mumps_wants_gather
+                                                  or n>self.gather_mumps_to_root_max_ndof):
+            return False
+        if self._custom_solve_routine_active():
+            return False   # the gathered path would run it on rank 0 alone; it refuses that
+        opts=PETSc.Options() #type:ignore
+        return (opts.getString("ksp_type","")=="preonly" #type:ignore
+                and opts.getString("pc_type","") in ("lu","cholesky") #type:ignore
+                and opts.getString("pc_factor_mat_solver_type","")=="mumps") #type:ignore
+
+    def _report_gather_to_root_once(self,n:int)->None:
+        if self._gather_notice_printed:
+            return
+        self._gather_notice_printed=True
+        from ..generic.mpi import get_mpi_rank
+        if get_mpi_rank()!=0 or self.problem.is_quiet():
+            return
+        print("NOTE: petsc_mumps now gathers this system ("+str(n)+" dofs) onto rank 0 and factorises it "
+              "there. Under MPI, PETSc hands MUMPS a distributed matrix, for which MUMPS ignores ICNTL(6)"
+              +(", and the distributed factorisation delayed "+str(self._last_delayed_pivots)+" pivots"
+                if self.gather_mumps_to_root is None else "")+
+              ". Assembly stays parallel. Set get_la_solver().gather_mumps_to_root=False to keep the "
+              "distributed factorisation.",flush=True)
+
+    def _check_delayed_pivots(self,n:int)->None:
+        """After a distributed MUMPS factorisation: does it ask for the gathered path from now on?"""
+        if self.gather_mumps_to_root is not None or self._mumps_wants_gather:
+            return
+        delayed=self._mumps_infog(13)   # global in MUMPS, so the same on every rank
+        if delayed is not None and delayed>self.gather_mumps_delayed_pivot_fraction*n:
+            self._last_delayed_pivots=delayed
+            self._mumps_wants_gather=True
+
     def solve_distributed(self, op_flag: int, allow_permutations: int, n: int, nnz_local: int, nrow_local: int, first_row: int, values: NPFloatArray, col_index: NPIntArray, row_start: NPIntArray, b: NPFloatArray, nprow: int, npcol: int, doc: int, data: NPUInt64Array, info: NPIntArray)->None:
         #print("solve distributed with flag ",op_flag)
+        if op_flag == 1:
+            gather=self._gather_mumps_to_root_now(n)
+            if gather!=self._gathered_mode:
+                # Switching modes, e.g. adaptivity took n across the limit. The objects of the other
+                # mode are of no use: COMM_WORLD ones (destroyed by every rank together, which this
+                # replicated branch guarantees) or rank 0's COMM_SELF ones. Forgetting the pattern makes
+                # both paths build afresh.
+                for attr in ("petsc_mat","ksp","x"):
+                    obj=getattr(self,attr)
+                    if obj is not None:
+                        obj.destroy() #type:ignore
+                        setattr(self,attr,None)
+                self._structure_id=0
+                self._structure_nnz=-1
+                self._structure_nrow_local=-1
+                self._structure_digest=None
+                self._gather_layout=None
+                self._gathered_mode=gather
+        if self._gathered_mode and op_flag in (1,2,3):
+            # Rank 0 runs solve_serial(), which builds everything on COMM_SELF -- no collective, as the
+            # gathered path requires -- and there MUMPS gets a centralized matrix.
+            return self._solve_distributed_on_root(op_flag,allow_permutations,n,nnz_local,nrow_local,
+                                                   first_row,values,col_index,row_start,b,nprow,npcol,
+                                                   doc,data,info)
         if op_flag == 1:
             # oomph passes a meaningful first_row only on the FACTORISE call; on the
             # back-substitution below it is 0 on every rank. Anything that needs to know which rows of
@@ -883,6 +973,7 @@ class PETSCSolver(GenericLinearSystemSolver):
             # an allreduce over the same split. first_row comes from the caller, never from len(b).
             b[:] = self._solve_newton_step(self._one_ksp_solve, b,
                                            first_row=self._solve_first_row, reduce_dot=True) #type:ignore
+            self._check_delayed_pivots(self.petsc_mat.getSize()[0]) #type:ignore
 
             #print('Converged in', self.ksp.getIterationNumber(), 'iterations.') #type:ignore
 

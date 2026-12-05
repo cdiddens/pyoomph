@@ -34,6 +34,11 @@
 # So the backend now gathers the matrix on rank 0 by default (centralize_matrix_under_mpi) while all
 # ranks still take part in the factorisation. Checked here: both input modes give the serial
 # solution, on every rank, with and without --distribute, and MUMPS reports which ICNTL(6) it used.
+#
+# petsc_mumps cannot centralize the matrix under MPI (PETSc does that only on one process), so it
+# gathers the system onto rank 0 and factorises it there instead - automatically once a distributed
+# factorisation delays more than a fraction of its pivots, or always/never on request. Checked for
+# all three, including the switch from distributed to gathered in the middle of a Newton solve.
 
 import json
 import os
@@ -45,6 +50,15 @@ import pytest
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _WORKER = os.path.join(_HERE, "mpi_mumps_input_worker.py")
+
+
+def _have_petsc_mumps():
+    try:
+        from petsc4py import PETSc
+        import pyoomph.solvers.petsc  # noqa: F401
+        return bool(PETSc.Sys.hasExternalPackage("mumps"))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _skip_reason():
@@ -126,3 +140,27 @@ def test_mumps_input_mode_matches_serial(tmp_path, serial_reference, centralize,
     assert len({r["l2"] for r in res}) == 1, "the ranks disagree: %s" % [r["l2"] for r in res]
     noted = "ignores ICNTL(6)" in proc.stdout
     assert noted == (not centralize), "the distributed-input note was %s" % ("missing" if not noted else "printed")
+
+
+@pytest.mark.skipif(not _have_petsc_mumps(), reason="needs petsc4py with MUMPS")
+@pytest.mark.parametrize("gather", ["auto", "always", "never", "trip"])
+@pytest.mark.parametrize("distribute", [False, True], ids=["replicated", "distribute"])
+def test_petsc_mumps_gather_matches_serial(tmp_path, serial_reference, gather, distribute):
+    ref = serial_reference  # the same cavity, solved serially; the solution does not depend on the backend
+    extra = ["--outdir", str(tmp_path / "out"), "--solver", "petsc_mumps", "--gather", gather,
+             "--mpi-output=all"] + (["--distribute"] if distribute else [])
+    nproc = 2
+    proc = _run(tmp_path, extra, nproc=nproc)
+    res = _results(proc)
+    assert proc.returncode == 0, "the run failed:\n%s\n%s" % (proc.stdout[-3000:], proc.stderr[-2000:])
+    assert len(res) == nproc, "expected one result per rank, got %d:\n%s" % (len(res), proc.stdout[-2000:])
+    expect_gathered = gather in ("always", "trip")   # the cavity delays no pivots, so "auto" stays distributed
+    for r in res:
+        assert "error" not in r, "rank %d failed: %s" % (r["rank"], r.get("error"))
+        assert r["finite"] and r["len_dofs"] == ref["ndof"]
+        assert r["l2"] == pytest.approx(ref["l2"], rel=1e-9)
+        assert r["maxres"] < 1e-7
+        assert r["gathered"] == expect_gathered
+    assert len({r["l2"] for r in res}) == 1, "the ranks disagree: %s" % [r["l2"] for r in res]
+    noted = "petsc_mumps now gathers" in proc.stdout
+    assert noted == expect_gathered
