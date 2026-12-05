@@ -1614,6 +1614,17 @@ VALIDATION: "dict[str,list]" = {
       # theory alongside. The simulated columns agree with the theory to about 0.1 %.
       Evolution("dilatational_modulus.txt", match="rows", reason="the first column does not grow"),
   ],
+  "Multicomponent_Flow/wedge_stick_slip.py": [
+      # Stick-slip contact line in a wedge driven back and forth: position, angle and the pinned/
+      # unpinned indicator over two periods, i.e. seven pin/unpin switches. The other columns of the
+      # file are constants (thresholds, equilibrium angle, surface tension, cl_pos_y=0).
+      #
+      # Serial, mpirun -n 4 (petsc_mumps and the native mumps backend) and --distribute all agreed to
+      # ~1e-14 on 5th December 2026, switches included, so the default tolerance stays. If a platform
+      # ever fails here with a whole block of rows off, look at the unpinned column first: a switch is a
+      # threshold decision, and an angle landing within round-off of a threshold would move it by a step.
+      Evolution("contact_line.txt", columns=["cl_pos_x[m]", "contact_angle[]", "unpinned[]"]),
+  ],
   "Multicomponent_Flow/marangoni_instability.py": [
       # Solutal Marangoni instability. The initial perturbation is a DeterministicRandomField with a
       # seed= passed, which is what makes this script checkable at all: it is the one random initial
