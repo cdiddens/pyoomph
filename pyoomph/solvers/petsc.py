@@ -625,24 +625,38 @@ class PETSCSolver(GenericLinearSystemSolver):
         if not self.problem.is_quiet():
             print("PETSc linear solve failed (" + described(reason)
                   + "); discarding the cached factorisation and retrying")
-        infog1 = self._mumps_infog(1)
-        if infog1 is not None and infog1 in _MUMPS_ICNTL14_ERRORS:
-            _increase_mumps_icntl14("mat_mumps_icntl_14", self.problem.is_quiet())
-        elif infog1 == _MUMPS_ICNTL23_ERROR:
-            print("MUMPS hit the working-memory cap set by -mat_mumps_icntl_23. Raise or remove that "
-                  "cap; ICNTL(14) cannot buy room a cap forbids.")
+        # One rebuild for anything recoverable, and further ones for as long as MUMPS keeps reporting
+        # a workspace error and ICNTL(14) can still grow -- the same escalation the eigensolver and the
+        # direct MUMPS backend do. Stopping after a single retry (20 -> 40) was one step short of
+        # wedge_stick_slip.py under mpirun -n 4, where the parallel analysis underestimates the fill-in
+        # of the pinned contact line's saddle-point system: it needs ~80, while serial MUMPS gets by with
+        # the default. INFOG is global, so every rank takes the same branch, and the rebuild is collective.
+        retries = 0
+        while True:
+            infog1 = self._mumps_infog(1)
+            workspace_error = infog1 is not None and infog1 in _MUMPS_ICNTL14_ERRORS
+            if retries > 0 and not workspace_error:
+                break   # the fresh analysis did not help and more room is not what is missing
+            if workspace_error:
+                if not _increase_mumps_icntl14("mat_mumps_icntl_14", self.problem.is_quiet()) and retries > 0:
+                    break   # ICNTL(14) is at its cap
+            elif infog1 == _MUMPS_ICNTL23_ERROR:
+                print("MUMPS hit the working-memory cap set by -mat_mumps_icntl_23. Raise or remove that "
+                      "cap; ICNTL(14) cannot buy room a cap forbids.")
 
-        self.ksp.destroy() #type:ignore
-        self.ksp = None
-        self.setup_solver()
-        assert self.ksp is not None
-        self.ksp.solve(bv, self.x) #type:ignore
-        reason = self.ksp.getConvergedReason() #type:ignore
-        if reason >= 0:
-            return
+            self.ksp.destroy() #type:ignore
+            self.ksp = None
+            self.setup_solver()
+            assert self.ksp is not None
+            self.ksp.solve(bv, self.x) #type:ignore
+            retries += 1
+            reason = self.ksp.getConvergedReason() #type:ignore
+            if reason >= 0:
+                return
 
         msg = ("The PETSc linear solver failed: " + described(reason)
-               + ", also on a retry with a freshly built factorisation. The solution vector is "
+               + ", also on " + str(retries) + " retr" + ("y" if retries == 1 else "ies")
+               + " with a freshly built factorisation. The solution vector is "
                  "meaningless, so the solve is aborted here rather than handing it to the Newton "
                  "solver as an inf/nan residual. Set "
                  "problem.get_la_solver().raise_on_failed_solve=False to downgrade this to a warning.")

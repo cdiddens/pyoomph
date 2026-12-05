@@ -114,7 +114,7 @@ The results are shown in :numref:`figmcflowoscbubble` (b) and (c). At high frequ
 	:class: with-shadow
 	:width: 100%
 
-	Oscillating bubble. (a) Radius of a clean bubble driven by an oscillating far-field pressure, compared to the Rayleigh-Plesset equation. (b) modulus and (c) phase of the complex dilatational modulus of a bubble in a soluble surfactant solution, compared to the linear theory :math:numref:`eqmcflowdilatmodulustheory` and the planar diffusion-controlled theory of :cite:t:`LucassenVanDenTempel1972`.
+	Oscillating bubble. (a) Radius of a clean bubble driven by an oscillating far-field pressure, compared to the Rayleigh-Plesset equation. (b) modulus and (c) phase of the complex dilatational modulus of a bubble in a soluble surfactant solution, compared to the linear theory :math:numref:`eqmcflowdilatmodulustheory` and the planar diffusion-controlled theory of Lucassen and van den Tempel.
 
 
 .. only:: html
