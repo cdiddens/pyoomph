@@ -195,11 +195,10 @@ def test_element_layout_unblocks_replicated_cr_condensation(tmp_path, nproc):
             "rank %d converged elsewhere: %.12g vs serial %.12g" % (r["rank"], r["checksum"], serial["checksum"])
 
 
-@pytest.mark.parametrize("distribute", [False, True], ids=["replicated", "distributed"])
-def test_the_layout_does_not_disturb_a_working_condensation(tmp_path, distribute):
-    """Distributed condensation already worked; adding a layout must not change what it computes."""
-    if not distribute:
-        pytest.skip("replicated without a layout is the refusal asserted above")
+def test_the_layout_does_not_disturb_a_working_condensation(tmp_path):
+    """Distributed condensation already worked; adding a layout must not change what it computes.
+
+    Distributed only: replicated without a layout is the refusal asserted above."""
     a = _ok(_run(4, tmp_path, layout="none", condense=1, distribute=True))
     b = _ok(_run(4, tmp_path, layout="elem", condense=1, distribute=True))
     assert all(r["condensed"] for r in a + b)
