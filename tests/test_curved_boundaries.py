@@ -1155,23 +1155,22 @@ def test_curved_tet_ball_is_exact(space, nref, tmp_path):
 # --------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("kind", ["wedge", "pyramid"])
-def test_refining_wedges_and_pyramids_falls_back_rather_than_throwing(kind, tmp_path):
-    """These two shapes have no son->father local-coordinate map, and must degrade, not abort.
+def test_refined_wedges_and_pyramids_carry_complete_topological_ids(kind, tmp_path):
+    """A refined wedge or pyramid mesh resolves every node's interface topological id from its father.
 
-    `Mesh::assign_interface_topological_ids()` runs from `actions_after_adapt()` on EVERY refinement
-    and used to call `get_nodal_s_in_father()` unconditionally, so refining any wedge or pyramid mesh
-    died with a bare "Implement" out of the middle of `refine_uniformly()` - which is what all four
-    refined cases of the test below were failing on, and it had nothing to do with curved boundaries.
-
-    Refusing is legitimate here: the ids exist for interface refinement coupling, which already falls
-    back to matching by position when they are incomplete. So the contract this pins is "incomplete,
-    reported as such", and it is the assertion that stops the abort coming back disguised as a fix.
+    `Mesh::assign_interface_topological_ids()` runs from `actions_after_adapt()` on every refinement.
+    It once called `get_nodal_s_in_father()` unconditionally and died with a bare "Implement" on these
+    shapes; then it left their nodes unset and the interface coupling compared positions instead. Both
+    shapes now report the son -> father map (BulkElementBase::mixed_split_nodal_s_in_father, which also
+    serves the four tet sons of a pyramid), and a coincident interface never falls back to positions,
+    so an incomplete set here would make any coupled interface on such a mesh throw. On a curved
+    boundary in particular: the ids are composed in the father's reference coordinates, so snapping the
+    son's nodes onto the surface must not disturb them.
     """
     out = _worker_lines(tmp_path, kind, "C1", 1)
     assert "TOPOIDS" in out, "worker did not report the topological-id completeness: " + repr(out)
-    assert out["TOPOIDS"] == "False", \
-        "a refined " + kind + " mesh claims complete interface topological ids, but no son->father " \
-        "map exists for it - either the map was implemented (update this test) or the ids are wrong"
+    assert out["TOPOIDS"] == "True", \
+        "a refined " + kind + " mesh has nodes without an interface topological id"
 
 
 @pytest.mark.parametrize("nref", [0, 1, 2])

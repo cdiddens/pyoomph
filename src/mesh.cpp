@@ -158,13 +158,16 @@ namespace pyoomph
   static std::vector<int> refinement_path_of(oomph::GeneralisedElement *e); // defined below
 
   // The packed path of e from its tree root, in the encoding get_element_structural_keys() documents:
-  // one step per level, 3 bits each, +1 so son 0 is not a no-op, with a leading 1 so that "root" and
-  // "first son of the root" differ. 1 means the element IS the root.
+  // one step per level, BulkElementBase::TREE_PATH_BASE (4 bits) each, +1 so son 0 is not a no-op, with a
+  // leading 1 so that "root" and "first son of the root" differ. 1 means the element IS the root.
   static long packed_path_of(oomph::GeneralisedElement *e)
   {
     long path = 1;
     for (int step : refinement_path_of(e))
-      path = path * 8 + (step + 1);
+    {
+      if (step + 1 > BulkElementBase::TREE_PATH_MAX_SONS) throw_runtime_error("Too many sons to pack into a refinement path");
+      path = path * BulkElementBase::TREE_PATH_BASE + (step + 1);
+    }
     return path;
   }
 
@@ -283,12 +286,14 @@ namespace pyoomph
       interface_topological_ids_complete = true;
       return;
     }
-    if (interface_topological_ids_complete && topo_ids_at_nnode == (unsigned long)this->nnode() &&
-        topo_ids_at_nelement == (unsigned long)nel)
-      return;
     // Group by refinement level rather than sorting: the levels are small integers and the common case
-    // is that there is nothing left to do at all.
+    // is that there is nothing left to do at all - which is decided by looking, not by a cache. There used
+    // to be one, keyed on the node and element counts, and it was wrong: the conformity repair merges
+    // sons and then refines the same fathers back, which restores both counts exactly while every rebuilt
+    // node is new and unset (measured on a split tet box, 128 sons merged and rebuilt). The positions then
+    // quietly stood in for the missing ids.
     unsigned maxlevel = 0;
+    bool any_unset_leaf_node = false;
     std::vector<BulkElementBase *> els;
     els.reserve(nel);
     for (unsigned e = 0; e < nel; e++)
@@ -297,28 +302,49 @@ namespace pyoomph
       if (!be) continue;
       els.push_back(be);
       maxlevel = std::max(maxlevel, be->refinement_level());
+      for (unsigned l = 0; l < be->nnode() && !any_unset_leaf_node; l++)
+        if (!static_cast<pyoomph::Node *>(be->node_pt(l))->has_interface_topological_id()) any_unset_leaf_node = true;
+    }
+    if (!any_unset_leaf_node)
+    {
+      interface_topological_ids_complete = true;
+      return;
+    }
+    // The ancestors of the leaves are swept too. A refinement by more than one level between two sweeps
+    // (RefineToLevel(3) on an unrefined mesh, or the conformity repair refining twice) creates nodes on
+    // the intermediate levels whose elements were never leaves when a sweep ran: their sons then found
+    // their father's corners unset and stayed unset themselves, and the interface matching quietly fell
+    // back to comparing positions. The fathers still hold their nodes (bar the orphaned interior ones,
+    // which are null and skipped), so resolving them level by level is enough.
+    std::vector<BulkElementBase *> sweep(els);
+    {
+      std::set<BulkElementBase *> seen(els.begin(), els.end());
+      for (size_t i = 0; i < sweep.size(); i++)
+      {
+        BulkElementBase *f = dynamic_cast<BulkElementBase *>(sweep[i]->father_element_pt());
+        if (f && seen.insert(f).second) sweep.push_back(f);
+      }
     }
 
     bool complete = true;
     for (unsigned lvl = 0; lvl <= maxlevel; lvl++)
     {
-      for (BulkElementBase *be : els)
+      for (BulkElementBase *be : sweep)
       {
         if (be->refinement_level() != lvl) continue;
         // Any node still unset here has to be resolved from the father; a level-0 element's nodes come
         // from the mesh generator and are stamped there.
         bool any_unset = false;
         for (unsigned l = 0; l < be->nnode(); l++)
-          if (!static_cast<pyoomph::Node *>(be->node_pt(l))->has_interface_topological_id()) { any_unset = true; break; }
+          if (be->node_pt(l) && !static_cast<pyoomph::Node *>(be->node_pt(l))->has_interface_topological_id()) { any_unset = true; break; }
         if (!any_unset) continue;
 
         BulkElementBase *father = dynamic_cast<BulkElementBase *>(be->father_element_pt());
         if (!father) { complete = false; continue; }
-        // Ask before calling: refusing is legitimate (a wedge or pyramid has no son->father map, and a
-        // tet refuses a pyramid father), and this sweep runs from actions_after_adapt() on EVERY
-        // refinement, so throwing here aborted any wedge/pyramid run that ever refined - the ids are
-        // only wanted for interface refinement coupling, which already falls back to position matching
-        // when they are incomplete. See BulkElementBase::can_report_nodal_s_in_father.
+        // Every refineable shape reports its son -> father map now - wedges, pyramids and the tets of a
+        // pyramid included (BulkElementBase::mixed_split_nodal_s_in_father). Asking first is kept for a
+        // shape added later without one: the node then stays unset, and the interface matching raises
+        // on it by name instead of quietly comparing positions.
         if (!be->can_report_nodal_s_in_father()) { complete = false; continue; }
         const std::vector<unsigned> &c1map = father->get_nodal_space_index_to_element_index_map()[SPACE_INDEX_C1];
         if (c1map.empty()) { complete = false; continue; }
@@ -327,7 +353,7 @@ namespace pyoomph
         for (unsigned l = 0; l < be->nnode(); l++)
         {
           pyoomph::Node *n = static_cast<pyoomph::Node *>(be->node_pt(l));
-          if (n->has_interface_topological_id()) continue;
+          if (!n || n->has_interface_topological_id()) continue;
           oomph::Vector<double> sfather;
           be->get_nodal_s_in_father(l, sfather);
           father->shape_at_s_C1(sfather, psi);
@@ -367,14 +393,12 @@ namespace pyoomph
     }
 
     // A node that is still unset after the sweep (e.g. rebuilt by the missing-master machinery rather
-    // than by a refinement this rank performed) makes the whole mesh fall back to position matching,
-    // rather than being compared as an unset id against a real one.
+    // than by a refinement this rank performed) marks the mesh incomplete. That is a diagnostic: the
+    // interface matching raises on an unset id rather than comparing it, or falling back to positions.
     for (BulkElementBase *be : els)
       for (unsigned l = 0; l < be->nnode(); l++)
         if (!static_cast<pyoomph::Node *>(be->node_pt(l))->has_interface_topological_id()) { complete = false; break; }
     interface_topological_ids_complete = complete;
-    topo_ids_at_nnode = (unsigned long)this->nnode();
-    topo_ids_at_nelement = (unsigned long)nel;
   }
 
   // Number the root elements in their current order. Must run BEFORE the problem is distributed,
@@ -418,9 +442,9 @@ namespace pyoomph
   }
 
   // (root index, packed tree path) for every element, in local element order. The path packs the
-  // index of each element within its father's sons, 3 bits per level, with a leading 1 so that "root"
-  // and "first son of the root" do not collide. 3 bits cover an octree; an int64 then holds ~20
-  // levels, far beyond any reachable refinement depth.
+  // index of each element within its father's sons, 4 bits per level (BulkElementBase::TREE_PATH_BASE),
+  // with a leading 1 so that "root" and "first son of the root" do not collide. 4 bits cover the
+  // pyramid's ten sons; an int64 then holds 15 levels, far beyond any reachable refinement depth.
   std::vector<long> Mesh::get_element_structural_keys()
   {
     std::vector<long> res(2 * this->nelement(), -1);
@@ -440,7 +464,7 @@ namespace pyoomph
 
   // The refinement path of e, read root -> leaf, as one entry per level (the index of the element
   // within its father's sons). Empty for an unrefined element. Digit-wise rather than packed, because
-  // the packed form of get_element_structural_keys() does not COMPARE correctly: path*8+(s+1) makes a
+  // the packed form of get_element_structural_keys() does not COMPARE correctly: path*16+(s+1) makes a
   // deep element numerically larger than a shallow one that precedes it in the tree.
   static std::vector<int> refinement_path_of(oomph::GeneralisedElement *e)
   {
@@ -551,9 +575,17 @@ namespace pyoomph
       std::set<long> &present = paths_of_root[r];
       // Insert the element and then its ancestors. Stopping at the first path already present keeps
       // this linear in the number of elements rather than in elements x depth.
-      for (long q = p; q > 0; q /= 8)
+      // The father of q is (q - 1) / BASE, not q / BASE: the digits run 1..BASE-1, so the last son of
+      // a father (digit BASE-1 would be fine, but with base 8 the octree's son 7 WAS digit 8) must not
+      // round up to the next father's path. q / 8 did exactly that for son 7, inserting a phantom path
+      // that a rank holding only part of a tree then reported as an extra son.
+      for (long q = p; q >= 1; q = (q - 1) / BulkElementBase::TREE_PATH_BASE)
+      {
         if (!present.insert(q).second)
           break;
+        if (q == 1)
+          break;
+      }
     }
     for (auto &entry : paths_of_root)
     {
@@ -562,14 +594,15 @@ namespace pyoomph
       size_t before = data.size();
       std::function<void(long)> walk = [&](long path)
       {
-        // Son s of path is path*8+(s+1); 3 bits per level, so at most 8 sons (an octree).
+        // Son s of path is path*BASE+(s+1); 4 bits per level, so at most 15 sons.
+        const long B = BulkElementBase::TREE_PATH_BASE;
         int ns = 0;
-        for (int s = 0; s < 8; s++)
-          if (present.count(path * 8 + (s + 1)))
+        for (int s = 0; s < BulkElementBase::TREE_PATH_MAX_SONS; s++)
+          if (present.count(path * B + (s + 1)))
             ns = s + 1;
         data.push_back(ns);
         for (int s = 0; s < ns; s++)
-          walk(path * 8 + (s + 1));
+          walk(path * B + (s + 1));
       };
       if (present.count(1))
         walk(1);
@@ -8508,7 +8541,7 @@ namespace pyoomph
   // The same element-for-element pairing as connect_interface_elements_by_kdtree, on the cross-domain
   // topological node identity instead of the positions: exact equality of a 128-bit digest rather than a
   // nearest-neighbour lookup with an epsilon, so it also stops being a question of how far the two sides'
-  // vertices have drifted apart under ALE. Only reached when both sides carry a complete set of ids.
+  // vertices have drifted apart under ALE. The caller has checked that every vertex carries an id.
   void InterfaceMesh::connect_interface_elements_topologically(InterfaceMesh *other)
   {
     std::map<std::set<std::pair<unsigned long long, unsigned long long>>, BulkElementBase *> nodes_to_elemB;
@@ -8573,23 +8606,26 @@ namespace pyoomph
     // The offset is what rules the topological path out for a periodic/translated pair: there the two
     // sides are DIFFERENT template facets, related only by the translation, and no topological identity
     // can bridge that. Those keep the KD-tree.
+    //
+    // A coincident pair is ALWAYS matched topologically; a vertex without an id is an error, not a reason
+    // to fall back to positions (InterfaceElementBase::require_interface_topological_id).
     bool topological = !topological_interface_keys_disabled();
     for (double o : this->opposite_offset_vector)
       if (o != 0.0) topological = false;
     if (topological)
     {
-      for (unsigned int ie = 0; ie < this->nelement() && topological; ie++)
-      {
-        BulkElementBase *e = dynamic_cast<BulkElementBase *>(this->element_pt(ie));
-        for (unsigned int in = 0; in < e->nvertex_node(); in++)
-          if (!static_cast<pyoomph::Node *>(e->vertex_node_pt(in))->has_interface_topological_id()) { topological = false; break; }
-      }
-      for (unsigned int ie = 0; ie < other->nelement() && topological; ie++)
-      {
-        BulkElementBase *e = dynamic_cast<BulkElementBase *>(other->element_pt(ie));
-        for (unsigned int in = 0; in < e->nvertex_node(); in++)
-          if (!static_cast<pyoomph::Node *>(e->vertex_node_pt(in))->has_interface_topological_id()) { topological = false; break; }
-      }
+      // Resolve first: not every route that creates nodes goes through adapt_finalise() - the state
+      // loader replays the refinement with refine_selected_elements_by_index and rebuilds the interfaces
+      // straight after. Idempotent, and a no-op once every node has an id.
+      for (InterfaceMesh *side : {this, other})
+        if (side->get_bulk_mesh()) side->get_bulk_mesh()->assign_interface_topological_ids();
+      for (InterfaceMesh *side : {this, other})
+        for (unsigned int ie = 0; ie < side->nelement(); ie++)
+        {
+          BulkElementBase *e = dynamic_cast<BulkElementBase *>(side->element_pt(ie));
+          for (unsigned int in = 0; in < e->nvertex_node(); in++)
+            InterfaceElementBase::require_interface_topological_id(e->vertex_node_pt(in));
+        }
     }
     if (topological)
     {

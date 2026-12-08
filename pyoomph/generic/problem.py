@@ -1158,8 +1158,10 @@ class Problem(_pyoomph.Problem):
         # one written by an earlier statement that has since finished. 0.1.6 adds the tracer
         # collections that live on an interface: only bulk meshes write theirs from inside their own
         # _define_state_file, so before it a continued run lost every particle a
-        # TracerTransferToInterface had trapped on a free surface. Older files still load.
-        self._dump_version = "0.1.6"
+        # TracerTransferToInterface had trapped on a free surface. 0.1.7 packs the refinement paths in the
+        # element/node keys with 4 bits per level instead of 3, since a pyramid has ten sons; the older
+        # base-8 keys are re-encoded on load (meshstate._rebase_paths). Older files still load.
+        self._dump_version = "0.1.7"
         self._last_bc_setting="init"
 
         self._output_step:int=0

@@ -154,3 +154,11 @@ def test_mixed_order_on_a_moving_interface_distributed(lo, up, tmp_path):
     # tri_left only for C2TB/C2TB is excluded elsewhere; here the quad kind is enough to state the point
     # and keeps the case small (CLAUDE.md: <= 4 ranks, small problems).
     _run([("quad", "move:%s/%s" % (lo, up), (1, 2, "estimator"))], 2, tmp_path)
+
+
+def test_wedge_and_pyramid_interfaces_distributed(tmp_path):
+    # The 3d interfaces whose cross-domain ids come from the wedge/pyramid son -> father map. The ids are
+    # composed by each rank from its own fathers, never communicated, and the pairing uses nothing else,
+    # so a rank that resolved a node differently from serial would tear the interface or throw.
+    _run([(k, "connect1", lv) for k in two_domain_cases.BOX3D_MIXED_SPLIT_KINDS
+          for lv in ((0, 2, "level"), (1, 2, "callback"))], 2, tmp_path)

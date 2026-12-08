@@ -59,6 +59,38 @@ if TYPE_CHECKING:
     from ..output.states import DumpFile
 
 
+# The packing of a refinement path, as BulkElementBase::TREE_PATH_BASE in elements.hpp: the son s of path p
+# is p*_PATH_BASE+(s+1), the root being 1. Base 16 (4 bits per level) since format 0.1.7, because a pyramid
+# has ten sons; before that it was base 8, which _rebase_paths converts on load.
+_PATH_BASE = 16
+_PATH_MAX_SONS = _PATH_BASE - 1
+_LEGACY_PATH_BASE = 8
+
+
+def _rebase_path(path: int, old_base: int, new_base: int) -> int:
+    """One packed path from old_base to new_base. Negative (unaddressable) paths are kept."""
+    if path < 1:
+        return path
+    digits = []
+    while path > 1:
+        d = (path - 1) % old_base + 1  # the digits run 1..old_base
+        digits.append(d)
+        path = (path - d) // old_base
+    out = 1
+    for d in reversed(digits):
+        out = out * new_base + d
+    return out
+
+
+def _rebase_paths(keys: "NPAnyIntArray", column: int, state: "DumpFile") -> "NPAnyIntArray":
+    """Re-encode the path column of a key array read from a state file written before format 0.1.7."""
+    if state.version_at_least(0, 1, 7) or keys.size == 0:
+        return keys
+    keys = numpy.array(keys, dtype=numpy.int64, copy=True)
+    keys[:, column] = [_rebase_path(int(p), _LEGACY_PATH_BASE, _PATH_BASE) for p in keys[:, column]]
+    return keys
+
+
 class StateFileInconsistency(RuntimeError):
     """Raised when the processes disagree about something they must agree on for the file to make sense."""
 
@@ -341,7 +373,7 @@ def _signature_to_paths(signature: NPAnyIntArray) -> set[int]:
         # Pushed in reverse so that son 0 and its whole subtree come off the stack before son 1, which
         # is the order the preorder walk wrote them in.
         for s in range(nsons - 1, -1, -1):
-            stack.append(path * 8 + s + 1)
+            stack.append(path * _PATH_BASE + s + 1)
     return out
 
 
@@ -351,14 +383,14 @@ def _paths_to_signature(paths: set[int]) -> list[int]:
     stack = [1]
     while stack:
         path = stack.pop()
-        # Son s of path is path*8+(s+1); 3 bits per level, so at most 8 sons (an octree).
+        # Son s of path is path*_PATH_BASE+(s+1); 4 bits per level, so at most 15 sons.
         nsons = 0
-        for s in range(8):
-            if path * 8 + s + 1 in paths:
+        for s in range(_PATH_MAX_SONS):
+            if path * _PATH_BASE + s + 1 in paths:
                 nsons = s + 1
         out.append(nsons)
         for s in range(nsons - 1, -1, -1):
-            stack.append(path * 8 + s + 1)
+            stack.append(path * _PATH_BASE + s + 1)
     return out
 
 
@@ -457,7 +489,7 @@ def read_interface_state(state: "DumpFile") -> "tuple[NPAnyIntArray, NPAnyIntArr
     keys = state.numpy_data(lambda: numpy.zeros((0, 3), dtype=numpy.int64), lambda v: v)  # type:ignore
     lens = state.numpy_data(lambda: numpy.zeros((0,), dtype=numpy.int32), lambda v: v)  # type:ignore
     data = state.numpy_data(lambda: numpy.zeros((0,), dtype=numpy.float64), lambda v: v)  # type:ignore
-    return keys, lens, data
+    return _rebase_paths(keys, 1, state), lens, data
 
 
 def apply_interface_state(mesh: "InterfaceMesh", keys: "NPAnyIntArray", lens: "NPAnyIntArray",
@@ -541,7 +573,7 @@ def _decode_signature(root: int, signature: NPAnyIntArray) -> dict[tuple[int, in
         position += 1
         out[(root, path)] = nsons
         for s in range(nsons):
-            walk(path * 8 + s + 1)
+            walk(path * _PATH_BASE + s + 1)
 
     walk(1)
     return out
@@ -594,10 +626,16 @@ def load_mesh_state(mesh: "BulkTemplateMesh", state: "DumpFile") -> None:
     for name in ("roots", "sig_lens", "sig_data", "node_keys", "node_lens", "node_data",
                  "elem_keys", "elem_lens", "elem_data"):
         read[name] = state.numpy_data(lambda: 0, lambda v: v)  # type:ignore
+    # The signature is son counts and needs nothing; the keys carry packed paths.
+    for name in ("node_keys", "elem_keys"):
+        read[name] = _rebase_paths(read[name], 1, state)
 
     while not mesh.unrefine_uniformly():  # down to the base mesh, then replay
         pass
     _replay_refinement(mesh, read["roots"], read["sig_lens"], read["sig_data"])
+    # The replay bypasses adapt_finalise(), so the nodes it created carry no interface topological id
+    # yet - and the interface meshes rebuilt below are matched on those ids.
+    mesh._assign_interface_topological_ids()
 
     # Interface meshes must exist before the nodal values are written, so that the additional
     # interface dofs are allocated on the nodes (same reason as in the pre-existing loader)

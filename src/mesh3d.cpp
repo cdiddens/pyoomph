@@ -104,6 +104,7 @@ namespace pyoomph
 	// pyoomph pass entirely -- refine_selected_elements / custom_adapt (the tet analogue of the 2d fix).
 	void TemplatedMeshBase3d::post_adapt_setup_hanging_nodes()
 	{
+		bool ran_generative_pass = false;
 		// --- Cross-shape 2:1 hanging for the registry-based families (tet, wedge, pyramid): pure OR mixed. --
 		// After non-uniform refinement a 2:1 interface has a finer neighbour whose extra face nodes must hang
 		// on the coarser leaf's interpolation. One generative, position-based pass (NOT locate_zeta): for
@@ -220,10 +221,36 @@ namespace pyoomph
 							}
 					}
 				}
-				return;
+				ran_generative_pass = true;
 			}
 		}
 
+#ifdef OOMPH_HAS_MPI
+		// The pass above starts by clearing EVERY node's hang, halo copies included, and can only re-derive
+		// a hang whose coarse element this rank holds. oomph's adapt has already synchronised the halo
+		// hanging status (TreeBasedRefineableMeshBase::synchronise_hanging_nodes, plus our
+		// additional_synchronise_hanging_nodes for masters this rank lacks) - but BEFORE this pass, which
+		// then wiped it. A halo node whose coarse neighbour lives only on its owner was left non-hanging
+		// with the constrained equation number, i.e. frozen at whatever value it held: measured on two
+		// pyramid domains coupled across a plane, rank 0 tied the lower side to those frozen halo copies
+		// of the upper side's hanging edge midpoints and converged to u=0 there instead of u=0.5. So
+		// synchronise once more, after the pass. Collective: decided on the GLOBAL flag, since a rank of a
+		// mixed mesh may hold no wedge or pyramid at all and skip the pass.
+		if (this->is_mesh_distributed() && this->communicator_pt())
+		{
+			MPI_Comm comm = this->communicator_pt()->mpi_comm();
+			int ran_local = ran_generative_pass ? 1 : 0, ran_any = 0;
+			MPI_Allreduce(&ran_local, &ran_any, 1, MPI_INT, MPI_MAX, comm);
+			if (ran_any)
+			{
+				unsigned ncont_local = 0, ncont_global = 0;
+				if (this->nelement() > 0)
+					ncont_local = dynamic_cast<oomph::RefineableElement *>(this->element_pt(0))->ncont_interpolated_values();
+				MPI_Allreduce(&ncont_local, &ncont_global, 1, MPI_UNSIGNED, MPI_MAX, comm);
+				this->synchronise_hanging_nodes(ncont_global);
+			}
+		}
+#endif
 	}
 
 	// Enforce 2:1 refinement balancing for tetrahedral meshes (see header). Iteratively refine any

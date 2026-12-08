@@ -48,12 +48,13 @@ namespace pyoomph
       if (!p.meshA || !p.meshB) return false;
       // Assign here rather than trusting a flag set at the last adaptation. Several paths create nodes
       // without going through adapt_finalise() -- refine_uniformly(), and the repair loop's own
-      // refine_selected_elements() between rounds -- and a stale "complete" would then hand an unset id
-      // to node_key(). Idempotent, and a no-op once every node has one.
+      // refine_selected_elements() between rounds. Idempotent, and a no-op once every node has one.
       p.meshA->assign_interface_topological_ids();
       p.meshB->assign_interface_topological_ids();
-      return p.meshA->has_complete_interface_topological_ids() &&
-             p.meshB->has_complete_interface_topological_ids();
+      // A coincident pair is ALWAYS matched topologically. There used to be a fallback to positions when
+      // either mesh had an unset id somewhere, which is exactly the case where positions go wrong (see
+      // node_key); an interface node without an id now raises in node_key instead, naming the node.
+      return true;
     }
 
     // The identity of an interface node: topological where available, quantised position otherwise.
@@ -70,9 +71,16 @@ namespace pyoomph
       if (topological)
       {
         pyoomph::Node *pn = static_cast<pyoomph::Node *>(n);
-        // Guaranteed by pair_is_topological (both meshes report a complete set), so an unset id here
-        // would mean a node reached the interface from outside those meshes.
-        if (!pn->has_interface_topological_id()) throw_runtime_error("Interface node without a topological identity");
+        if (!pn->has_interface_topological_id())
+        {
+          std::ostringstream oss;
+          oss << "Interface node at x=(";
+          for (unsigned d = 0; d < n->ndim(); d++) oss << (d ? "," : "") << n->x(d);
+          oss << ") has no topological identity, so the two sides of a coincident interface cannot be matched. "
+                 "Every node is stamped by its MeshTemplate or resolved from its father by "
+                 "Mesh::assign_interface_topological_ids(); this one was created outside both routes.";
+          throw_runtime_error(oss.str());
+        }
         const std::array<unsigned long long, 2> &id = pn->get_interface_topological_id();
         return InterfacePosKey{(long long)id[0], (long long)id[1], 0};
       }

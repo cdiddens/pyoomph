@@ -127,25 +127,40 @@ namespace pyoomph
 		return dynamic_cast<oomph::RefineableTElement<3> *>(tree->father_pt()->object_pt()) != NULL;
 	}
 
+	// A tet whose father is a pyramid (one of the four tets of the red split) takes the pyramid's map,
+	// BulkElementBase::mixed_split_nodal_s_in_father; every other tet the 1->8 tet map above.
 	void BulkElementTetra3dC1::get_nodal_s_in_father(const unsigned int &l, oomph::Vector<double> &sfather)
 	{
+		if (this->mixed_split_nodal_s_in_father(l, sfather)) return;
 		tet3d_nodal_s_in_father(this, l, sfather);
 	}
 
 	bool BulkElementTetra3dC1::can_report_nodal_s_in_father() const
 	{
-		return tet3d_can_report_nodal_s_in_father(this);
+		return this->has_mixed_split_father() || tet3d_can_report_nodal_s_in_father(this);
 	}
 
 	void BulkElementTetra3dC2::get_nodal_s_in_father(const unsigned int &l, oomph::Vector<double> &sfather)
 	{
+		if (this->mixed_split_nodal_s_in_father(l, sfather)) return;
 		tet3d_nodal_s_in_father(this, l, sfather);
 	}
 
 	bool BulkElementTetra3dC2::can_report_nodal_s_in_father() const
 	{
-		return tet3d_can_report_nodal_s_in_father(this);
+		return this->has_mixed_split_father() || tet3d_can_report_nodal_s_in_father(this);
 	}
+
+	// Wedges and pyramids: only the mixed-split map exists for them (see elements.hpp).
+	static void mixed_split_nodal_s_in_father_or_throw(BulkElementBase *el, const unsigned int &l, oomph::Vector<double> &sfather)
+	{
+		if (!el->mixed_split_nodal_s_in_father(l, sfather))
+			throw_runtime_error(std::string("get_nodal_s_in_father on an element without a wedge or pyramid father: ") + typeid(*el).name());
+	}
+	void BulkElementWedge3dC1::get_nodal_s_in_father(const unsigned int &l, oomph::Vector<double> &sfather) { mixed_split_nodal_s_in_father_or_throw(this, l, sfather); }
+	void BulkElementWedge3dC2::get_nodal_s_in_father(const unsigned int &l, oomph::Vector<double> &sfather) { mixed_split_nodal_s_in_father_or_throw(this, l, sfather); }
+	void BulkElementPyramid3dC1::get_nodal_s_in_father(const unsigned int &l, oomph::Vector<double> &sfather) { mixed_split_nodal_s_in_father_or_throw(this, l, sfather); }
+	void BulkElementPyramid3dC2::get_nodal_s_in_father(const unsigned int &l, oomph::Vector<double> &sfather) { mixed_split_nodal_s_in_father_or_throw(this, l, sfather); }
 
 	//////////////////////////////
 

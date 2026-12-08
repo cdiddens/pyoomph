@@ -132,6 +132,22 @@ namespace pyoomph
 
 	bool BulkElementBase::son_node_s_in_father(const unsigned int &l, oomph::Vector<double> &sfather)
 	{
+		if (!this->can_report_nodal_s_in_father()) return false;
+		this->get_nodal_s_in_father(l, sfather);
+		return true;
+	}
+
+	bool BulkElementBase::has_mixed_split_father() const
+	{
+		oomph::Tree *my_tree = const_cast<BulkElementBase *>(this)->tree_pt();
+		if (!my_tree || !my_tree->father_pt()) return false;
+		oomph::GeneralisedElement *father = my_tree->father_pt()->object_pt();
+		if (dynamic_cast<oomph::RefineablePyramidElement *>(father)) return true;
+		return dynamic_cast<const oomph::RefineableWedgeElement *>(this) && dynamic_cast<oomph::RefineableWedgeElement *>(father);
+	}
+
+	bool BulkElementBase::mixed_split_nodal_s_in_father(const unsigned int &l, oomph::Vector<double> &sfather)
+	{
 		oomph::Tree *my_tree = this->tree_pt();
 		if (!my_tree || !my_tree->father_pt()) return false;
 		oomph::GeneralisedElement *father = my_tree->father_pt()->object_pt();
@@ -169,9 +185,7 @@ namespace pyoomph
 				for (unsigned d = 0; d < 3; d++) sfather[d] += w[k] * sv[k][d];
 			return true;
 		}
-		if (!this->can_report_nodal_s_in_father()) return false;
-		this->get_nodal_s_in_father(l, sfather);
-		return true;
+		return false;
 	}
 
 	// Solves the small dense n x n system M x = b in place (b becomes x), Gaussian elimination with
@@ -416,7 +430,7 @@ namespace pyoomph
 		// and become unwritable again - the stamp is only laid down while the mesh is still whole.
 		this->global_root_index = father->global_root_index;
 		// The son's address is the father's path with one more step appended, packed the way
-		// Mesh::get_element_structural_keys() packs it (3 bits per level, +1 so that son 0 is not a
+		// Mesh::get_element_structural_keys() packs it (TREE_PATH_BASE, +1 so that son 0 is not a
 		// no-op). Recomputing it from the tree is not an option once the mesh has been distributed:
 		// the tree no longer reaches back past the distribution.
 		if (father->global_root_path >= 0)
@@ -428,7 +442,10 @@ namespace pyoomph
 				for (unsigned sn = 0; sn < f->nsons(); sn++)
 					if (f->son_pt(sn) == this->tree_pt()) { which = (long)sn; break; }
 			}
-			if (which >= 0) this->global_root_path = father->global_root_path * 8 + (which + 1);
+			if (which >= 0) {
+				if (which + 1 > TREE_PATH_MAX_SONS) throw_runtime_error("Too many sons to pack into a refinement path");
+				this->global_root_path = father->global_root_path * TREE_PATH_BASE + (which + 1);
+			}
 		}
 
 		oomph::QuadTree *quadtree_pt = dynamic_cast<oomph::QuadTree *>(Tree_pt);

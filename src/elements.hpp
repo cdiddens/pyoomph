@@ -768,6 +768,13 @@ namespace pyoomph
     // from the tree afterwards, so a live walk answers "root, no steps" for every element and 240 of
     // 256 addresses collide. Only a stamp taken beforehand can still say where an element sits.
     long global_root_path = -1;
+    // The packing of global_root_path (and of every structural key): path = father_path * BASE + (son + 1),
+    // the root being 1. Base 16, i.e. 4 bits per level, because a pyramid has TEN sons (the red split) and
+    // the 3 bits that sufficed for an octree let sons 8 and 9 of one father collide with sons 0 and 1 of
+    // the next. The digits are 1..BASE-1, so the father of a path q is (q - 1) / BASE. int64 holds 15
+    // levels. A state file before format 0.1.7 holds base-8 paths; meshstate.py re-encodes them on load.
+    static const long TREE_PATH_BASE = 16;
+    static const int TREE_PATH_MAX_SONS = 15;
     // Transient (per tesselated-numpy pass, cleared by Mesh::to_numpy / get_num_numpy_elemental_indices):
     // for each finer-neighbour hanging node registered on THIS element, its LOCAL coordinate in this element,
     // computed TOPOLOGICALLY by the finer neighbour from the tree neighbour finder (no physical geometry, no
@@ -1433,22 +1440,21 @@ namespace pyoomph
     // Whether get_nodal_s_in_father() will actually answer, asked WITHOUT provoking the throw above.
     // Default false, paired with the default that throws: a shape that implements neither is
     // consistent, and a shape that implements the map overrides both. Getting that pairing wrong the
-    // safe way round costs a fallback, never a wrong coordinate.
+    // safe way round leaves a node without an interface id, which the coupling then reports by name -
+    // never a wrong coordinate.
     //
-    // It exists because refusing is legitimate here and two shapes do refuse: wedges and pyramids
-    // do not implement get_nodal_s_in_father (their map is in son_node_s_in_father below, which the
-    // interface topological ids do not use yet), and a TETRAHEDRON refuses when its father is a PYRAMID, since
-    // the mixed red split is not the 1->8 tet map (see tet3d_nodal_s_in_father). That is why the
-    // predicate is dynamic rather than a per-class constant. Callers that can degrade must ask first:
-    // Mesh::assign_interface_topological_ids() did not, so refining any wedge or pyramid mesh aborted
-    // the whole run inside actions_after_adapt() with a bare "Implement".
+    // Every refineable bulk shape implements the map; the only refusal left is an element without a
+    // father. Callers that can degrade must still ask first.
     virtual bool can_report_nodal_s_in_father() const { return false; }
-    // The father-local coordinate of son node l for EVERY shape, including the ones the virtual above
-    // refuses: a son of a pyramid (pyramid or tet) and a wedge son take it from the same
-    // son_vertices_in_father tables and C1 son shapes their build() places the nodes with; everything
-    // else asks get_nodal_s_in_father(). Returns false if neither route applies. Used to carry the
-    // discontinuous (DG/DL/D0) data across a split and a merge, see further_build().
+    // get_nodal_s_in_father() if can_report_nodal_s_in_father(), else false - the non-throwing form.
     bool son_node_s_in_father(const unsigned int &l, oomph::Vector<double> &sfather);
+    // The son -> father map of the two splits that are not a single-shape tree map: any son of a PYRAMID
+    // (its six sub-pyramids and four tets, the red split) and a WEDGE son of a wedge. Both take it from the
+    // son_vertices_in_father tables and C1 son shapes their build() places the nodes with, so a node's
+    // father coordinate is exactly where it was created; the pyramid apex is special-cased as there.
+    // False if this element is neither. Backs get_nodal_s_in_father() of wedges, pyramids and pyramid-tets.
+    bool mixed_split_nodal_s_in_father(const unsigned int &l, oomph::Vector<double> &sfather);
+    bool has_mixed_split_father() const;
     // The son -> father local map s_father = A s_son + c, least-squares fitted through all son nodes.
     // Every isotropic split implemented here is affine, so the fit is exact; false if it is not (max
     // residual above 1e-9) or if son_node_s_in_father() cannot answer. A is row-major dim x dim.
@@ -1741,13 +1747,19 @@ namespace pyoomph
     // Must be implemented per concrete Interface*Element* subclass (the matching logic - which
     // permutations of nodes to try - depends on the face's geometric shape).
     virtual void analyze_opposite_orientation(const std::vector<double> & ) { throw_runtime_error("Implement"); }
+  public:
     // How far a vertex node of this side is from a candidate vertex on the opposite side, as the
-    // squared distance the permutation search minimises. TOPOLOGICAL when both nodes carry a
-    // cross-domain identity and the connection is coincident: 0 for the same node, 1 for a different
-    // one. The geometric answer is no longer a reliable one at a mixed-order interface -- a C2 side's
-    // interface is a quadratic curve where a C1 side's is the chord, so the two sides' vertices are
-    // genuinely apart and the nearest miss is not a match. See pyoomph::Node::interface_topological_id.
+    // squared distance the permutation search minimises. TOPOLOGICAL whenever the connection is
+    // coincident: 0 for the same node, 1 for a different one, and an error if either lacks an id.
+    // Positions only for a periodic (offset) pair. The geometric answer is not a reliable one at a
+    // mixed-order interface -- a C2 side's interface is a quadratic curve where a C1 side's is the
+    // chord, so the two sides' vertices are genuinely apart and the nearest miss is not a match. See
+    // pyoomph::Node::interface_topological_id. Public for the quad-face orientation analyser.
     static double vertex_match_distance2(oomph::Node *a, oomph::Node *b, const std::vector<double> &offset);
+    // Raises, naming the node, if n carries no cross-domain topological identity.
+    static void require_interface_topological_id(oomph::Node *n);
+
+  protected:
     // Adds the discontinuous-Galerkin (DG) field data of the attached bulk element as external data
     // of this interface element, so generated interface code can access DG fields of the bulk domain.
     virtual void add_DG_external_data();

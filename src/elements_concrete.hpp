@@ -987,7 +987,7 @@ namespace pyoomph
     // See BulkElementTri2dC1::get_nodal_s_in_father, 3d counterpart: the son's own local coordinate
     // mapped up through the barycentric affine son->father map of the 1->8 tet split.
     void get_nodal_s_in_father(const unsigned int &l, oomph::Vector<double> &sfather) override;
-    bool can_report_nodal_s_in_father() const override; // false when the father is a pyramid
+    bool can_report_nodal_s_in_father() const override; // a tet son of a tet or of a pyramid
     const std::vector<std::vector<int>> & get_element_index_to_nodal_space_index_map() const override {return Element_Index_To_Nodal_Space_Index_Map;}
     const std::vector<unsigned> & non_vertex_node_indices() const override {return Non_Vertex_Node_Indices;}
     const std::vector<std::vector<unsigned>> & get_nodal_space_index_to_element_index_map() const override {return Nodal_Space_Index_To_Element_Index_Map;}
@@ -1115,7 +1115,7 @@ namespace pyoomph
     // See BulkElementTri2dC1::get_nodal_s_in_father, 3d counterpart: the son's own local coordinate
     // mapped up through the barycentric affine son->father map of the 1->8 tet split.
     void get_nodal_s_in_father(const unsigned int &l, oomph::Vector<double> &sfather) override;
-    bool can_report_nodal_s_in_father() const override; // false when the father is a pyramid
+    bool can_report_nodal_s_in_father() const override; // a tet son of a tet or of a pyramid
     const std::vector<std::vector<int>> & get_element_index_to_nodal_space_index_map() const override {return Element_Index_To_Nodal_Space_Index_Map;}
     const std::vector<unsigned> & non_vertex_node_indices() const override {return Non_Vertex_Node_Indices;}
     const std::vector<std::vector<std::vector<unsigned>>> & get_dummy_value_interpolation_map() const override {return Dummy_Value_Interpolation_Map;}  
@@ -1287,6 +1287,10 @@ namespace pyoomph
       void get_x_from_macro_element(const unsigned &t, const oomph::Vector<double> &s, oomph::Vector<double> &x) override
       { this->get_x_from_generic_macro_element(t, s, x); }
       void shape_at_s_C1(const oomph::Vector<double> &s, oomph::Shape &psi) const override { this->shape(s, psi); }
+       // The son -> father map of the wedge 1->8 and the pyramid red split; see
+       // BulkElementBase::mixed_split_nodal_s_in_father. Every son of either has one.
+       void get_nodal_s_in_father(const unsigned int &l, oomph::Vector<double> &sfather) override;
+       bool can_report_nodal_s_in_father() const override { return this->has_mixed_split_father(); }
       void shape_at_s_C2(const oomph::Vector<double> &, oomph::Shape &) const override { throw_runtime_error("Makes no sense"); }
       void shape_at_s_DL(const oomph::Vector<double> &, oomph::Shape &) const override;
       void dshape_local_at_s_C1(const oomph::Vector<double> &s, oomph::Shape &psi, oomph::DShape &dpsi) const override { this->dshape_local(s, psi, dpsi); }
@@ -1354,6 +1358,10 @@ namespace pyoomph
       void get_x_from_macro_element(const unsigned &t, const oomph::Vector<double> &s, oomph::Vector<double> &x) override
       { this->get_x_from_generic_macro_element(t, s, x); }
       void shape_at_s_C1(const oomph::Vector<double> &s, oomph::Shape &psi) const override { this->shape(s, psi); }
+       // The son -> father map of the wedge 1->8 and the pyramid red split; see
+       // BulkElementBase::mixed_split_nodal_s_in_father. Every son of either has one.
+       void get_nodal_s_in_father(const unsigned int &l, oomph::Vector<double> &sfather) override;
+       bool can_report_nodal_s_in_father() const override { return this->has_mixed_split_father(); }
       void shape_at_s_C2(const oomph::Vector<double> &, oomph::Shape &) const override { throw_runtime_error("Makes no sense"); }
       void shape_at_s_DL(const oomph::Vector<double> &, oomph::Shape &) const override;
       void dshape_local_at_s_C1(const oomph::Vector<double> &s, oomph::Shape &psi, oomph::DShape &dpsi) const override { this->dshape_local(s, psi, dpsi); }
@@ -1421,6 +1429,10 @@ namespace pyoomph
       unsigned get_meshio_type_index() const override { return 26; }
       void shape(const oomph::Vector<double> &s, oomph::Shape &psi) const override {oomph::WedgeElementC2::shape(s, psi); }
       void shape_at_s_C1(const oomph::Vector<double> &s, oomph::Shape &psi) const override { oomph::WedgeElementShapeC1::shape(s, psi); }
+       // The son -> father map of the wedge 1->8 and the pyramid red split; see
+       // BulkElementBase::mixed_split_nodal_s_in_father. Every son of either has one.
+       void get_nodal_s_in_father(const unsigned int &l, oomph::Vector<double> &sfather) override;
+       bool can_report_nodal_s_in_father() const override { return this->has_mixed_split_father(); }
       void shape_at_s_C2(const oomph::Vector<double> &s, oomph::Shape &psi) const override { this->shape(s, psi); }      
       void shape_at_s_DL(const oomph::Vector<double> &s, oomph::Shape &psi) const override;
       void dshape_local_at_s_C2(const oomph::Vector<double> &s, oomph::Shape &psi, oomph::DShape &dpsi) const override { this->dshape_local(s, psi, dpsi); }
@@ -1551,6 +1563,10 @@ namespace pyoomph
       unsigned get_meshio_type_index() const override { return 27; }      
       void shape(const oomph::Vector<double> &s, oomph::Shape &psi) const override {oomph::PyramidElementC2::shape(s, psi); }
       void shape_at_s_C1(const oomph::Vector<double> &s, oomph::Shape &psi) const override { oomph::PyramidElementShapeC1::shape(s, psi); }
+       // The son -> father map of the wedge 1->8 and the pyramid red split; see
+       // BulkElementBase::mixed_split_nodal_s_in_father. Every son of either has one.
+       void get_nodal_s_in_father(const unsigned int &l, oomph::Vector<double> &sfather) override;
+       bool can_report_nodal_s_in_father() const override { return this->has_mixed_split_father(); }
       void shape_at_s_C2(const oomph::Vector<double> &s, oomph::Shape &psi) const override { this->shape(s, psi); }      
       void shape_at_s_DL(const oomph::Vector<double> &s, oomph::Shape &psi) const override;
       void dshape_local_at_s_C2(const oomph::Vector<double> &s, oomph::Shape &psi, oomph::DShape &dpsi) const override { this->dshape_local(s, psi, dpsi); }

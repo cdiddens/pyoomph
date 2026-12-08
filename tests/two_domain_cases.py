@@ -76,7 +76,12 @@ MESH_KINDS = ["quad", "tri_left", "tri_crossed", "mixed"]
 # Kinds with a CURVED interface, kept out of MESH_KINDS so the existing matrix is unchanged.
 CURVED_KINDS = ["curved", "curved_tri"]
 # The 3d two-domain kinds: a facet is a quad / a triangle rather than a line.
-BOX3D_KINDS = ["box_hex", "box_tet"]
+BOX3D_KINDS = ["box_hex", "box_tet", "box_wedge", "box_pyr", "box_pyr_hex", "box_tet_wedge"]
+# The 3d kinds whose interface facets belong to wedges or pyramids (or a tet of a pyramid), i.e. those
+# whose cross-domain node identities need the wedge/pyramid son -> father map. Lower/upper family:
+#   box_wedge     wedge/wedge, triangular facets       box_pyr        pyramid/pyramid, quad facets
+#   box_pyr_hex   pyramid below, brick above (quads)   box_tet_wedge  tet below, wedge above (triangles)
+BOX3D_MIXED_SPLIT_KINDS = ["box_wedge", "box_pyr", "box_pyr_hex", "box_tet_wedge"]
 EQUATIONS = ["connect1", "connect2", "connect12", "ale"]
 
 # The spaces a family can actually carry. The bubble spaces exist only on simplices, so a quad domain
@@ -248,9 +253,11 @@ class SplitBoxMesh3D(MeshTemplate):
     def __init__(self, N=2, family="hex"):
         super().__init__()
         self.N, self.family = N, family
+        # "lo/up" gives the two domains different families; a bare name is used for both.
+        self.families = tuple(family.split("/")) if "/" in family else (family, family)
 
     def define_geometry(self):
-        from box_mesh_3d import _KUHN, _CUBE_FACES_CYCLIC
+        from box_mesh_3d import _KUHN, _CUBE_FACES_CYCLIC, MixedBoxMesh3D
         N, h = self.N, 1.0 / self.N
         half = N // 2
         lower, upper = self.new_domain("lower"), self.new_domain("upper")
@@ -270,15 +277,11 @@ class SplitBoxMesh3D(MeshTemplate):
                     c = [node(x0 + bx * h, y0 + by * h, z0 + bz * h)
                          for bz in (0, 1) for by in (0, 1) for bx in (0, 1)]
                     dom = lower if k < half else upper
-                    if self.family == "hex":
-                        dom.add_brick_3d_C1(*c)
-                        faces.extend([tuple(c[q] for q in f) for f in _CUBE_FACES_CYCLIC])
-                    else:
-                        for t in _KUHN:
-                            nn = [c[q] for q in t]
-                            dom.add_tetra_3d_C1(*nn)
-                            faces.extend([(nn[1], nn[2], nn[3]), (nn[0], nn[2], nn[3]),
-                                          (nn[0], nn[1], nn[3]), (nn[0], nn[1], nn[2])])
+                    fam = self.families[0] if k < half else self.families[1]
+                    ctr = (x0 + h / 2, y0 + h / 2, z0 + h / 2)
+                    # The cell filling of box_mesh_3d, which conforms across a z plane for brick/brick,
+                    # brick/pyramid, pyramid/pyramid, wedge/wedge, tet/tet and tet/wedge.
+                    MixedBoxMesh3D._fill_cell(self, dom, fam, c, ctr, node, faces, coords)
 
         walls = {"left": (0, 0.0), "right": (0, 1.0), "front": (1, 0.0), "back": (1, 1.0),
                  "bottom": (2, 0.0), "top": (2, 1.0), "interface": (2, 0.5)}
@@ -294,6 +297,14 @@ def make_mesh(kind, N=4):
         return SplitBoxMesh3D(N=max(N // 2, 2), family="hex")
     if kind == "box_tet":
         return SplitBoxMesh3D(N=max(N // 2, 2), family="tet")
+    if kind == "box_wedge":
+        return SplitBoxMesh3D(N=max(N // 2, 2), family="wedge")
+    if kind == "box_pyr":
+        return SplitBoxMesh3D(N=max(N // 2, 2), family="pyr")
+    if kind == "box_pyr_hex":
+        return SplitBoxMesh3D(N=max(N // 2, 2), family="pyr/hex")
+    if kind == "box_tet_wedge":
+        return SplitBoxMesh3D(N=max(N // 2, 2), family="tet/wedge")
     if kind == "curved":
         return CurvedTwoDomainMesh(N=N)
     if kind == "curved_tri":
@@ -561,7 +572,8 @@ class TwoDomainProblem(Problem):
             # threshold at level lo, so nothing was refined and the case tested nothing at all.
             base = {"quad": h * h, "tri_left": 0.5 * h * h, "tri_crossed": 0.25 * h * h,
                     "mixed": h * h, "curved": h * h, "curved_tri": 0.5 * h * h,
-                    "box_hex": h ** 3, "box_tet": h ** 3 / 6}[self.kind]  # "mixed" is quads BELOW, and the criterion is on "lower"
+                    "box_hex": h ** 3, "box_tet": h ** 3 / 6, "box_wedge": h ** 3 / 2, "box_pyr": h ** 3 / 6,
+                    "box_pyr_hex": h ** 3 / 6, "box_tet_wedge": h ** 3 / 6}[self.kind]  # "mixed" is quads BELOW, and the criterion is on "lower"
             # Just under the area at level hi-1: those elements refine, level-hi ones do not.
             self += RefineMaxElementSize(0.99 * base / 4 ** (hi - 1)) @ "lower"
         elif crit == "callback":

@@ -1084,6 +1084,17 @@ namespace pyoomph
     return res;
   }
 
+  void InterfaceElementBase::require_interface_topological_id(oomph::Node *n)
+  {
+    if (static_cast<pyoomph::Node *>(n)->has_interface_topological_id()) return;
+    std::string pos;
+    for (unsigned d = 0; d < n->ndim(); d++) pos += (d ? "," : "") + std::to_string(n->x(d));
+    throw_runtime_error("Interface vertex at x=(" + pos + ") has no topological identity, so the two sides of a "
+                        "coincident interface cannot be matched. Every node is stamped by its MeshTemplate or resolved "
+                        "from its father by Mesh::assign_interface_topological_ids(); this one was created outside both "
+                        "routes.");
+  }
+
   // See the declaration in elements.hpp.
   double InterfaceElementBase::vertex_match_distance2(oomph::Node *a, oomph::Node *b, const std::vector<double> &offset)
   {
@@ -1092,9 +1103,10 @@ namespace pyoomph
     bool coincident = true;
     for (double o : offset)
       if (o != 0.0) { coincident = false; break; }
-    if (coincident && !topological_interface_keys_disabled() &&
-        pa->has_interface_topological_id() && pb->has_interface_topological_id())
+    if (coincident && !topological_interface_keys_disabled())
     {
+      require_interface_topological_id(pa);
+      require_interface_topological_id(pb);
       return (pa->get_interface_topological_id() == pb->get_interface_topological_id()) ? 0.0 : 1.0;
     }
     double d2 = 0.0;
@@ -1123,8 +1135,7 @@ namespace pyoomph
       {
         std::vector<int> perm = node_index_map(p, 2);
         pyoomph::Node *nopp = static_cast<pyoomph::Node *>(opposite->vertex_node_pt(perm[i]));
-        for (unsigned int k = 0; k < std::min(nthis->ndim(), nopp->ndim()); k++)
-          pdists[p] += (nthis->x(k) - nopp->x(k) + offset[k]) * (nthis->x(k) - nopp->x(k) + offset[k]);
+        pdists[p] += InterfaceElementBase::vertex_match_distance2(nthis, nopp, offset);
       }
     }
     double best_dist = pdists[0];

@@ -89,10 +89,6 @@ namespace pyoomph
 	protected:
 		// See has_complete_interface_topological_ids().
 		bool interface_topological_ids_complete = false;
-		// (nnode, nelement) at the last completed sweep. Nodes are only ever created by generation or by
-		// refinement, both of which change these, so an unchanged pair means there is nothing to do --
-		// which matters because pair_is_topological() asks once per pair per repair round.
-		unsigned long topo_ids_at_nnode = 0, topo_ids_at_nelement = 0;
 
 		Problem *problem; // Owning Problem (non-owning pointer)
 		std::string domainname; // Name of the domain this mesh represents, e.g. as used in the Python interface
@@ -379,8 +375,8 @@ namespace pyoomph
 		// performed, halo elements included). Sets interface_topological_ids_complete.
 		void assign_interface_topological_ids();
 		// Did the last assign_interface_topological_ids() reach every node of this mesh? False means
-		// something was created outside the two routes above, and the interface machinery must then fall
-		// back to matching by position rather than silently compare an unset id.
+		// something was created outside the two routes above. Diagnostic only: a coincident interface is
+		// always matched topologically, and an interface node without an id raises there.
 		bool has_complete_interface_topological_ids() const { return interface_topological_ids_complete; }
 
 		// --- Partition-independent addressing, for state files (dev_docs/distributed_state_files.md) ---
@@ -714,8 +710,9 @@ namespace pyoomph
 		// a periodic domain) by nearest-neighbor lookup via a KD-tree, populating opposite_interior_facets etc.
 		virtual void connect_interface_elements_by_kdtree(InterfaceMesh *other);
 		// The same pairing on the cross-domain topological node identity rather than on the positions.
-		// Used by connect_interface_elements_by_kdtree whenever both sides carry a complete set of ids and
-		// the connection is coincident; see pyoomph::Node::interface_topological_id.
+		// Used by connect_interface_elements_by_kdtree for every coincident connection (a node without an
+		// id is an error there); only a translated/periodic pair keeps the positions. See
+		// pyoomph::Node::interface_topological_id.
 		virtual void connect_interface_elements_topologically(InterfaceMesh *other);
 		unsigned get_nodal_dimension() override;
 		int get_element_dimension() override;
