@@ -307,3 +307,34 @@ def test_the_repair_can_be_switched_off():
         assert m.repair_boundary_node_membership is False
         pr.refine_uniformly()
         assert m.check_boundary_node_membership() == (0, 0)
+
+
+def test_removing_the_last_boundary_frees_the_boundary_coordinates():
+    # remove_from_boundary used to erase the node's zeta for that boundary but keep the emptied map,
+    # so boundary_coordinates_have_been_set_up() stayed true on a node with no coordinates left
+    # (dev_docs/boundary_node_membership.md section 8, item 2). Use a corner node, which sits on two
+    # boundaries, so the map is checked both while it still holds an entry and once it is empty.
+    bnames = {"left": "wall", "bottom": "wall", "right": "right", "top": "top"}
+    with _Wall(N=2, split=False, boundary_names=bnames) as pr:
+        pr.initialise()
+        m = pr.get_mesh("domain")
+        corner = next(n for n in m.nodes() if len(n.get_boundary_indices()) == 2)
+        b1, b2 = sorted(corner.get_boundary_indices())
+        corner.set_coordinates_on_boundary(b1, [0.25])
+        corner.set_coordinates_on_boundary(b2, [0.75])
+        assert corner._boundary_coordinates_have_been_set_up()
+
+        corner.remove_from_boundary(b1)
+        assert corner.get_boundary_indices() == {b2}
+        assert corner._boundary_coordinates_have_been_set_up()
+        assert corner.get_coordinates_on_boundary(b2) == [0.75]
+
+        corner.remove_from_boundary(b2)
+        assert corner.get_boundary_indices() == set()
+        assert not corner._boundary_coordinates_have_been_set_up()
+
+        # The node can join a boundary again and get fresh storage.
+        corner.add_to_boundary(b2)
+        assert not corner._boundary_coordinates_have_been_set_up()
+        corner.set_coordinates_on_boundary(b2, [0.5])
+        assert corner.get_coordinates_on_boundary(b2) == [0.5]

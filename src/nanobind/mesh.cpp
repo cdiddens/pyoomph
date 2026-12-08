@@ -511,6 +511,8 @@ void PyReg_Mesh(nb::module_ &m)
 			for(unsigned int i=0;i<zeta.size();i++){zeta[i]=zeta_prime[i];};
 			return zeta;
 		}, nb::arg("boundary_index"), "Returns the intrinsic boundary coordinate(s) zeta of this node on the given mesh boundary")
+		.def("_boundary_coordinates_have_been_set_up", [](pyoomph::Node *n)
+			 { return n->boundary_coordinates_have_been_set_up(); }, "Diagnostic: True if this node holds boundary-coordinate storage for at least one boundary")
 		.def("is_a_copy", [](pyoomph::Node *n)
 			 { return n->is_a_copy(); }, "Returns True if this node is a periodic copy of another node, i.e. if it shares that node's values and equation numbers instead of owning any")
 		.def("copied_node_pt", [](pyoomph::Node *n)

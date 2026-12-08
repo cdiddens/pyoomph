@@ -3083,6 +3083,14 @@ namespace oomph
       delete (*Boundary_coordinates_pt)[b];
       // Delete the entry in the map
       Boundary_coordinates_pt->erase(b);
+      // FOR PYOOMPH: free the map once it is empty, as is done for
+      // Boundaries_pt below, so boundary_coordinates_have_been_set_up()
+      // is false again on a node with no coordinates left
+      if (Boundary_coordinates_pt->empty())
+      {
+        delete Boundary_coordinates_pt;
+        Boundary_coordinates_pt = 0;
+      }
     }
 
     // If all entries have been removed, delete the storage

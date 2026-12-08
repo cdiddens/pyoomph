@@ -844,3 +844,17 @@ it on one rank: under "mpirun -n 2 --distribute" rank 1 raised that error and th
 find_neighbours() keeps its own throw, so calling it directly on an empty forest is still reported.
 Upstream equivalent: none known; upstream has the guard in the quad and oct forests but not in the
 binary one.
+
+##########################################################################
+nodes.cc (Changed on 8th December 2026, BoundaryNodeBase::remove_from_boundary frees an empty
+Boundary_coordinates_pt map):
+remove_from_boundary erased the node's entry for boundary b from Boundary_coordinates_pt but never
+deleted the map once it was empty, unlike its handling of Boundaries_pt a few lines below. So
+boundary_coordinates_have_been_set_up() stayed true on a node with no boundary coordinates left.
+pyoomph removes spurious boundary memberships (TemplatedMeshBase::repair_boundary_node_membership_from_face_tags, see
+dev_docs/boundary_node_membership.md section 8 item 2) and reads that flag when it fills the zeta
+buffers of a face element (src/elements.cpp, fill_element_info), where a true flag on such a node
+leads to get_coordinates_on_boundary dereferencing a map entry that does not exist.
+The map is now deleted and the pointer reset when the last entry goes, which is what the destructor
+and the Boundaries_pt branch already do.
+Upstream equivalent: none; upstream has the same asymmetry.

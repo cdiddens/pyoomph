@@ -1160,8 +1160,6 @@ namespace pyoomph
       }
       std::map<std::string, GiNaC::ex> expanded_scales;
       GiNaC::ex expand_placeholders(GiNaC::ex inp, std::string where, bool raise_error = true);
-      // To prevent tons of Python callbacks in e.g. UNIFAC to substitute molefraction by subexpressions, we cache the expanded callbacks
-      std::map<std::tuple<std::string, const bool, const GiNaC::ex, FiniteElementCode *, bool, bool, std::string>, GiNaC::ex> expanded_additional_field_cache;
       virtual void set_equations(Equations *eqs) { equations = eqs; }
       virtual Equations *get_equations() { return equations; }
       virtual void index_fields(); // Assigns each registered field's per-node data index within its space

@@ -1239,8 +1239,8 @@ namespace pyoomph
 	// code->expanded_scales (only ever assigned, same value for the same field, so a skipped repeat
 	// assignment changes nothing).
 	// Nothing whose expansion touched a Python-overridable hook is cached - those are user code, and
-	// there is already a disabled cache for exactly them (expanded_additional_field_cache, "Do not
-	// use the cache for the moment") that this must not quietly re-enable. The exclusion propagates
+	// their result may depend on Python state the key cannot see. (A per-code cache for exactly these,
+	// which also left taginfo.expansion_mode out of its key, sat disabled here and was removed.) The exclusion propagates
 	// to ancestors via python_hook_calls, since caching a parent freezes the hook's result just as
 	// effectively; only excluding the calling node was tried first and was not enough.
 	GiNaC::ex ReplaceFieldsToNonDimFields::operator()(const GiNaC::ex &inp)
@@ -1372,30 +1372,14 @@ namespace pyoomph
 				return scale * coordsys->get_mode_expansion_of_var_or_test(mycode, fieldname, true, true, mycode->get_field_by_name(fieldname)->get_shape_expansion(taginfo.no_jacobian, taginfo.no_hessian), where, taginfo.expansion_mode);
 			}
 
-			std::tuple<std::string, const bool, const GiNaC::ex, FiniteElementCode *, bool, bool, std::string> cache_key = std::make_tuple(fieldname, true, inp, code, taginfo.no_jacobian, taginfo.no_hessian, where);
-			GiNaC::ex res;
-			bool add_to_cache;
-			if (false && mycode->expanded_additional_field_cache.count(cache_key)) //Do not use the cache for the moment
-			{
-				res = mycode->expanded_additional_field_cache[cache_key];
-				add_to_cache = false;
-			}
-			else
-			{
-				python_hook_calls++; // see the comment on operator()
-				res = mycode->expand_additional_field(fieldname, true, inp, code, taginfo.no_jacobian, taginfo.no_hessian, where);
-				add_to_cache = true;
-			}
+			python_hook_calls++; // see the comment on operator()
+			GiNaC::ex res = mycode->expand_additional_field(fieldname, true, inp, code, taginfo.no_jacobian, taginfo.no_hessian, where);
 			if (pyoomph_verbose)
 				std::cout << "expand_additional_field of " << inp << " @ CODE " << mycode << " gave " << res << std::endl;
 
 			//			res=res.map(*this);
 			ReplaceFieldsToNonDimFields further_expansion(mycode, where);
 			res = res.map(further_expansion);
-			if (add_to_cache)
-			{
-				mycode->expanded_additional_field_cache[cache_key] = res;
-			}
 			if (pyoomph_verbose)
 				std::cout << "which was further expanded from " << inp << " @ CODE " << mycode << " to " << res << std::endl;
 
@@ -1444,27 +1428,10 @@ namespace pyoomph
 				auto *coordsys = mycode->get_coordinate_system();
 				return coordsys->get_mode_expansion_of_var_or_test(mycode, fieldname, true, false, mycode->get_field_by_name(fieldname)->get_shape_expansion(taginfo.no_jacobian, taginfo.no_hessian), where, taginfo.expansion_mode);
 			}
-			std::tuple<std::string, const bool, const GiNaC::ex, FiniteElementCode *, bool, bool, std::string> cache_key = std::make_tuple(fieldname, false, inp, code, taginfo.no_jacobian, taginfo.no_hessian, where);
-			GiNaC::ex res;
-			bool add_to_cache;
-			if (false && mycode->expanded_additional_field_cache.count(cache_key)) // Do not use the cache for the moment
-			{
-				res = mycode->expanded_additional_field_cache[cache_key];
-				add_to_cache = false;
-			}
-			else
-			{
-				python_hook_calls++; // see the comment on operator()
-				res = mycode->expand_additional_field(fieldname, false, inp, code, taginfo.no_jacobian, taginfo.no_hessian, where);
-				add_to_cache = true;
-			}
+			python_hook_calls++; // see the comment on operator()
+			GiNaC::ex res = mycode->expand_additional_field(fieldname, false, inp, code, taginfo.no_jacobian, taginfo.no_hessian, where);
 			ReplaceFieldsToNonDimFields further_expansion(mycode, where);
-			res = res.map(further_expansion);
-			if (add_to_cache)
-			{
-				mycode->expanded_additional_field_cache[cache_key] = res;
-			}
-			return res;
+			return res.map(further_expansion);
 		}
 		else if (is_ex_the_function(inp, expressions::dimtestfunction))
 		{
