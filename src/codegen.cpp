@@ -129,6 +129,22 @@ namespace pyoomph
 	// Only negative INTEGER exponents, and only global parameters, whose value is fixed for the whole
 	// assembly. Do not widen this to arbitrary printed subtrees: that is the general CSE pass of 8.3,
 	// which was built, measured at -1.9% and reverted.
+	// The _rgp_<i> symbols, created once, at load time: a fresh symbol per substitution would order the
+	// products it lands in by a serial that counts what the process created before (see position_arg in
+	// expressions.cpp). Beyond the pool a fresh one is still correct, only no longer reproducible.
+	static const std::vector<GiNaC::potential_real_symbol> &parameter_reciprocal_symbols()
+	{
+		static const std::vector<GiNaC::potential_real_symbol> pool = []
+		{
+			std::vector<GiNaC::potential_real_symbol> v;
+			for (unsigned k = 0; k < 128; k++)
+				v.push_back(GiNaC::potential_real_symbol("_rgp_" + std::to_string(k)));
+			return v;
+		}();
+		return pool;
+	}
+	static const std::vector<GiNaC::potential_real_symbol> &__parameter_reciprocal_symbols_at_load = parameter_reciprocal_symbols();
+
 	class ParameterReciprocals : public GiNaC::map_function
 	{
 		FiniteElementCode *code;
@@ -148,7 +164,8 @@ namespace pyoomph
 				if (it != code->global_parameter_to_local_indices.end() && code->params_declared_in_current_function.count(it->second))
 				{
 					const unsigned local_index = it->second;
-					const GiNaC::ex recip = GiNaC::potential_real_symbol("_rgp_" + std::to_string(local_index));
+					const auto &pool = parameter_reciprocal_symbols();
+					const GiNaC::ex recip = local_index < pool.size() ? GiNaC::ex(pool[local_index]) : GiNaC::ex(GiNaC::potential_real_symbol("_rgp_" + std::to_string(local_index)));
 					const long n = -(long)GiNaC::ex_to<GiNaC::numeric>(inp.op(1)).to_long();
 					return (n == 1 ? recip : GiNaC::power(recip, GiNaC::numeric(n)));
 				}
@@ -3053,17 +3070,35 @@ namespace pyoomph
 		return false; // a power of an atom, or an atom inside a function: not linear
 	}
 
+	// The stand-ins for the atoms in split_entry_by_l_shape, created once, at load time. Fresh symbols per
+	// entry made the generated code depend on the process's history: substituting them re-canonicalises the
+	// entry, GiNaC orders terms by the symbols' hash and serial, and a symbol's serial counts the symbols
+	// created before it - so the same coefficient came out as -dx*(y^2-1) in one code and dx*(1-y^2) in the
+	// next (found by Tier-2 shadow mode). An entry with more atoms than the pool is not hoisted.
+	static const std::vector<GiNaC::symbol> &hoist_atom_symbols()
+	{
+		static const std::vector<GiNaC::symbol> pool = []
+		{
+			std::vector<GiNaC::symbol> v;
+			for (unsigned k = 0; k < 256; k++)
+				v.push_back(GiNaC::symbol("__hoist_atom_" + std::to_string(k)));
+			return v;
+		}();
+		return pool;
+	}
+	static const std::vector<GiNaC::symbol> &__hoist_atom_symbols_at_load = hoist_atom_symbols(); // create them during static initialisation, not at first use
+
 	// entry == sum_k coeffs[k] * atoms[k], or false and nothing usable.
 	static bool split_entry_by_l_shape(const GiNaC::ex &entry, const std::vector<GiNaC::ex> &atoms,
 									   std::vector<GiNaC::ex> &coeffs)
 	{
-		std::vector<GiNaC::symbol> syms;
+		const std::vector<GiNaC::symbol> &pool = hoist_atom_symbols();
+		if (atoms.size() > pool.size())
+			return false;
+		std::vector<GiNaC::symbol> syms(pool.begin(), pool.begin() + atoms.size());
 		GiNaC::exmap m;
 		for (size_t k = 0; k < atoms.size(); k++)
-		{
-			syms.push_back(GiNaC::symbol("__hoist_atom_" + std::to_string(k)));
-			m[atoms[k]] = syms.back();
-		}
+			m[atoms[k]] = syms[k];
 		const GiNaC::ex sub = entry.subs(m, GiNaC::subs_options::no_pattern);
 		std::vector<GiNaC::ex> acc(atoms.size(), GiNaC::ex(0));
 		if (!accumulate_linear_in(sub, GiNaC::ex(1), syms, acc))
@@ -7776,12 +7811,39 @@ namespace pyoomph
 	{
 		std::ostringstream os;
 		GiNaC::print_dflt pc(os);
+		// Python callbacks print as "<name @address>": the address says nothing stable, and two callbacks can
+		// share it in turn while their unique ids - which the generated code embeds - differ. So every printed
+		// expression is also scanned, and the ids and the C code of what it calls are listed at the end.
+		std::set<unsigned> fp_cb_ids;
+		std::map<unsigned, CustomMultiReturnExpressionBase *> fp_mr;
+		auto scan_callbacks = [&](const GiNaC::ex &e)
+		{
+			for (GiNaC::const_preorder_iterator it = e.preorder_begin(); it != e.preorder_end(); ++it)
+			{
+				if (GiNaC::is_a<GiNaC::GiNaCCustomMathExpressionWrapper>(*it))
+				{
+					auto *c = GiNaC::ex_to<GiNaC::GiNaCCustomMathExpressionWrapper>(*it).get_struct().cme;
+					if (c)
+						fp_cb_ids.insert(c->get_unique_id());
+				}
+				else if (GiNaC::is_a<GiNaC::GiNaCCustomMultiReturnExpressionWrapper>(*it))
+				{
+					auto *c = GiNaC::ex_to<GiNaC::GiNaCCustomMultiReturnExpressionWrapper>(*it).get_struct().cme;
+					if (c)
+						fp_mr[c->unique_id] = c;
+				}
+			}
+		};
 		auto print_ex = [&](const GiNaC::ex &e)
-		{ e.print(pc); os << "\n"; };
+		{ e.print(pc); os << "\n"; scan_callbacks(e); };
 		auto print_named_ex_map = [&](const std::map<std::string, GiNaC::ex> &m)
 		{ for (auto &kv : m) { os << kv.first << "="; print_ex(kv.second); } };
 
-		os << "FMT11\n"; // Bump whenever this function's coverage/format changes
+		os << "FMT12\n"; // Bump whenever this function's coverage/format changes
+		// FMT12: debug_jacobian_epsilon and the dominant (coordinate) space are covered, the Eulerian element
+		// size prints whether it carries the coordinate system, and the unique ids and C code of the Python
+		// callbacks the expressions call are listed, as are the units of the integral/local/extremum/tracer
+		// expressions. All were found by shadow mode over the test suite.
 		// FMT11: the two switches of the azimuthal real/imaginary split are covered -
 		// PYOOMPH_DISABLE_REIM_FOLD (whether subexpression() reports the real/imaginary part of a
 		// provably real marker, which changes how far the split expands products) and
@@ -7812,6 +7874,7 @@ namespace pyoomph
 		   << " sw_no_unit_mask=" << !__unit_mask_on
 		   << " sw_no_reim_fold=" << (getenv("PYOOMPH_DISABLE_REIM_FOLD") != NULL)
 		   << " sw_ccf_max=" << (getenv("PYOOMPH_UNIT_CCF_MAX_TERMS") ? getenv("PYOOMPH_UNIT_CCF_MAX_TERMS") : "default") << "\n";
+		os << "debug_jacobian_epsilon=" << debug_jacobian_epsilon << " coordinate_space=" << coordinate_space << "\n";
 		os << "dim=" << nodal_dim << " lagr_dim=" << lagr_dim << " max_dt_order=" << max_dt_order << " integration_order=" << integration_order << "\n";
 		os << "generate_hessian=" << generate_hessian << " assemble_hessian_by_symmetry=" << assemble_hessian_by_symmetry << "\n";
 		os << "analytical_jacobian=" << analytical_jacobian << " analytical_position_jacobian=" << analytical_position_jacobian << "\n";
@@ -7984,6 +8047,13 @@ namespace pyoomph
 		print_named_ex_map(extremum_expressions);
 		os << "tracer_advection_terms:\n";
 		print_named_ex_map(tracer_advection_terms);
+		// The units of these four are written into the generated code (as comments), so the same
+		// nondimensional expression with another scale has to give another fingerprint.
+		os << "units:\n";
+		print_named_ex_map(integral_expression_units);
+		print_named_ex_map(local_expression_units);
+		print_named_ex_map(extremum_expression_units);
+		print_named_ex_map(tracer_advection_units);
 
 		// Only the (deterministic, construction-order-based) identity of referenced Python callbacks is
 		// captured here, not whether the Python-side callable they wrap changed - a known coverage gap,
@@ -7996,6 +8066,17 @@ namespace pyoomph
 		for (auto *c : multi_ret_expressions)
 			os << (c ? (long)c->unique_id : -1L) << ",";
 		os << "\n";
+		os << "callbacks_in_expressions=";
+		for (unsigned id : fp_cb_ids)
+			os << id << ",";
+		os << "\n";
+		// The C code of a multi-return callback comes from Python (_get_c_code), which reads state no
+		// expression shows (the UNIFAC models emit different bodies for the same printed call).
+		os << "multi_returns_in_expressions:\n";
+		for (auto &kv : fp_mr)
+			os << kv.first << ":" << kv.second->get_id_name() << "\n" << kv.second->_get_c_code() << "\n" << kv.second->_get_c_code_second_derivatives() << "\n";
+		for (auto &kv : multi_return_ccodes)
+			os << "registered_multi_return " << kv.first->unique_id << ":" << kv.second.first << "\n" << kv.second.second << "\n";
 
 		os << "bulk_code=" << (bulk_code ? "1" : "0") << " opposite_interface_code=" << (opposite_interface_code ? "1" : "0") << "\n";
 		os << "required_odes_count=" << required_odes.size() << "\n";
@@ -8543,13 +8624,13 @@ namespace pyoomph
 		std::vector<std::string> dir{"x", "y", "z"};
 		for (unsigned int i = 0; i < this->nodal_dim; i++)
 		{
-			sublist.append(this->get_field_by_name("coordinate_" + dir[i])->get_shape_expansion() == GiNaC::potential_real_symbol("_x[" + std::to_string(i) + "]"));
-			sublist.append(this->get_field_by_name("mesh_" + dir[i])->get_shape_expansion() == GiNaC::potential_real_symbol("_x[" + std::to_string(i) + "]"));
+			sublist.append(this->get_field_by_name("coordinate_" + dir[i])->get_shape_expansion() == pyoomph::expressions::position_arg[i]);
+			sublist.append(this->get_field_by_name("mesh_" + dir[i])->get_shape_expansion() == pyoomph::expressions::position_arg[i]);
 		}
 
 		for (unsigned int i = 0; i < this->lagr_dim; i++)
 		{
-			sublist.append(this->get_field_by_name("lagrangian_" + dir[i])->get_shape_expansion() == GiNaC::potential_real_symbol("_xlagr[" + std::to_string(i) + "]"));
+			sublist.append(this->get_field_by_name("lagrangian_" + dir[i])->get_shape_expansion() == pyoomph::expressions::lagrangian_arg[i]);
 		}
 
 		bool no_else = true;
@@ -8658,13 +8739,13 @@ namespace pyoomph
 		std::vector<std::string> dir{"x", "y", "z"};
 		for (unsigned int i = 0; i < this->nodal_dim; i++)
 		{
-			sublist.append(this->get_field_by_name("coordinate_" + dir[i])->get_shape_expansion() == GiNaC::potential_real_symbol("_x[" + std::to_string(i) + "]"));
-			sublist.append(this->get_field_by_name("mesh_" + dir[i])->get_shape_expansion() == GiNaC::potential_real_symbol("_x[" + std::to_string(i) + "]"));
+			sublist.append(this->get_field_by_name("coordinate_" + dir[i])->get_shape_expansion() == pyoomph::expressions::position_arg[i]);
+			sublist.append(this->get_field_by_name("mesh_" + dir[i])->get_shape_expansion() == pyoomph::expressions::position_arg[i]);
 		}
 
 		for (unsigned int i = 0; i < this->lagr_dim; i++)
 		{
-			sublist.append(this->get_field_by_name("lagrangian_" + dir[i])->get_shape_expansion() == GiNaC::potential_real_symbol("_xlagr[" + std::to_string(i) + "]"));
+			sublist.append(this->get_field_by_name("lagrangian_" + dir[i])->get_shape_expansion() == pyoomph::expressions::lagrangian_arg[i]);
 		}
 
 		bool no_else = true;
@@ -9441,7 +9522,7 @@ namespace pyoomph
 		for (unsigned int i = 0; i < this->nodal_dim; i++)
 		{
 			//		    std::cout << "coordinate_"+dir[i] << "  : " << this->get_field_by_name("coordinate_"+dir[i])->get_shape_expansion() << std::endl;
-			dir_syms.push_back(GiNaC::potential_real_symbol("_x[" + std::to_string(i) + "]"));
+			dir_syms.push_back(pyoomph::expressions::position_arg[i]);
 			sublist.append(this->get_field_by_name("coordinate_" + dir[i])->get_shape_expansion() == dir_syms.back());
 			sublist.append(this->get_field_by_name("mesh_" + dir[i])->get_shape_expansion() == dir_syms.back());
 		}
@@ -12392,7 +12473,10 @@ namespace GiNaC
 			}
 			else
 			{
-				c.s << "<Elemsize Eulerian" << hist_str << ">";
+				// The coordinate system has to show here too: the fingerprint of the JIT cache's Tier 2 prints
+				// residuals with this printer, and without it the sizes with and without 2*pi*r printed alike
+				// while generating elemsize_Eulerian and elemsize_Eulerian_cartesian.
+				c.s << "<Elemsize Eulerian " << (get_struct().is_with_coordsys() ? "with coordsys" : "cartesian") << hist_str << ">";
 			}
 		}
 	}

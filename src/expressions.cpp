@@ -423,6 +423,13 @@ namespace pyoomph
 		potential_real_symbol zeta_coordinate_2("zeta_coordinate_2");
 		potential_real_symbol zeta_coordinate_3("zeta_coordinate_3");
 		potential_real_symbol t("t");
+		// The raw position/Lagrangian-coordinate arguments of the generated initial-condition, Dirichlet-condition
+		// and geometric-Jacobian helpers. They must be created once, here, and not per element code: GiNaC orders
+		// the terms of a sum by the symbols' hash and serial, and a symbol's serial is the number of symbols the
+		// process created before it. Fresh symbols per code made the same equations print their terms in an
+		// order that depended on what had been generated earlier in the run (found by Tier-2 shadow mode).
+		potential_real_symbol position_arg[3] = {potential_real_symbol("_x[0]"), potential_real_symbol("_x[1]"), potential_real_symbol("_x[2]")};
+		potential_real_symbol lagrangian_arg[3] = {potential_real_symbol("_xlagr[0]"), potential_real_symbol("_xlagr[1]"), potential_real_symbol("_xlagr[2]")};
 		potential_real_symbol _dt_BDF1("_dt_BDF1");
 		potential_real_symbol _dt_BDF2("_dt_BDF2");
 		potential_real_symbol _dt_Newmark2("_dt_Newmark2");

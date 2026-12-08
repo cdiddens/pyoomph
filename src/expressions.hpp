@@ -492,6 +492,7 @@ namespace pyoomph
 
     // Time and per-scheme (sub-)timestep symbols used by the generated code's time discretization
     extern GiNaC::potential_real_symbol t, _dt_BDF1, _dt_BDF2, _dt_Newmark2;
+    extern GiNaC::potential_real_symbol position_arg[3], lagrangian_arg[3]; // _x[i] / _xlagr[i] of the generated IC/DBC helpers, created once (see expressions.cpp)
     extern GiNaC::potential_real_symbol __partial_t_mass_matrix; // This symbol is used to identify partial_t terms to put in the mass matrix
     extern GiNaC::potential_real_symbol dt;
     extern GiNaC::idx l_shape; // Symbolic loop index over shape functions/nodes (corresponds to the "l_shape" loop variable in generated C code)

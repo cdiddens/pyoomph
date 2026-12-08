@@ -238,7 +238,11 @@ def tier2_shadow_enabled() -> bool:
 # 9: contribution classes distinguish the two sides of an interior facet (@opposite).
 # 10: buffer aliases - the emitted code binds loop-invariant shapeinfo->/eleminfo-> accesses to
 #     locals at the top of each integration-point body, so unchanged inputs emit different text.
-FINGERPRINT_FORMAT_VERSION = 10
+# 11: the _x[i]/_xlagr[i] arguments of the IC/DBC helpers are created once per process instead of per code,
+#     so their terms print in one order; records made before could only mismatch against that.
+# 12: (FMT12) settings, element-size flavour, callback ids/C code and expression units are covered, and the
+#     hoisted coefficients no longer depend on fresh symbols.
+FINGERPRINT_FORMAT_VERSION = 12
 
 
 class JITCache:
@@ -290,12 +294,32 @@ class JITCache:
                 recorded = f.read().strip()
         except OSError:
             recorded = None
+        keep_dir = os.environ.get("PYOOMPH_JIT_CACHE_TIER2_KEEP", "")
         if recorded is not None and recorded != code_key:
             print("*** JIT cache Tier-2 shadow-mode MISMATCH for " + label + ": the same pre-codegen "
                   "fingerprint previously produced different generated code than this run. The fingerprint's "
                   "coverage (see get_precodegen_fingerprint_text() in src/codegen.cpp) is missing something - "
                   "Tier 2 is NOT yet safe to trust for skipping codegen in this case. Codegen ran in full "
-                  "regardless; this is reported for investigation only.")
+                  "regardless; this is reported for investigation only." +
+                  ("" if keep_dir else " Set PYOOMPH_JIT_CACHE_TIER2_KEEP=<dir> to keep the fingerprint and "
+                   "both generated files for comparison.") +
+                  " (fingerprint " + fp_key[:16] + ", code " + recorded[:16] + " before, " + code_key[:16] + " now)")
+        if keep_dir:
+            # Investigation aid: keep what produced each record, so a mismatch can be diffed instead of
+            # guessed at. Content-addressed, so the two sides of a mismatch sit side by side as
+            # <fp>.fingerprint, <fp>.<code>.c and <fp>.<othercode>.c.
+            try:
+                os.makedirs(keep_dir, exist_ok=True)
+                fp_file = os.path.join(keep_dir, fp_key[:16] + ".fingerprint")
+                if not os.path.exists(fp_file):
+                    with open(fp_file, "w") as f:
+                        f.write(fingerprint_text)
+                c_file = os.path.join(keep_dir, fp_key[:16] + "." + code_key[:16] + ".c")
+                if not os.path.exists(c_file):
+                    with open(c_file, "w") as f:
+                        f.write("// " + label + "\n" + actual_code_text)
+            except OSError:
+                pass
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp_")
