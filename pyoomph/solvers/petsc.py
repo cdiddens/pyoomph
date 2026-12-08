@@ -1420,6 +1420,32 @@ class SlepcEigenSolver(GenericEigenSolver):
             return PETSc.Vec().createWithArray(local,size=(nrow_local,n),comm=PETSc.COMM_WORLD) #type:ignore
         return PETSc.Vec().createWithArray(numpy.ascontiguousarray(arr),comm=PETSc.COMM_WORLD) #type:ignore
 
+    @staticmethod
+    def _initial_space_rows(v0:NPComplexArray | NPFloatArray,ncv:int)->list[NPComplexArray | NPFloatArray]:
+        """The rows of a start vector (or of a stack of them) as SLEPc's initial space, at most ncv.
+
+        A previous eigenvector is complex even when the pencil is real, and a real PETSc build cannot
+        take it: Vec.createWithArray refuses the cast. On such a build a complex vector is passed as
+        its real and imaginary parts, which span the same space as the vector and its conjugate - and
+        a real solver finds a complex pair as exactly that pair. An imaginary part that is zero (a real
+        eigenvalue's vector) is dropped. v0 is replicated, so every rank makes the same choice.
+        """
+        rows=[v0] if len(v0.shape)==1 else [v0[i,:] for i in range(v0.shape[0])]
+        if numpy.issubdtype(numpy.dtype(PETSc.ScalarType),numpy.complexfloating): #type:ignore
+            return rows[:ncv]
+        res:list[NPComplexArray | NPFloatArray]=[]
+        for row in rows:
+            if not numpy.iscomplexobj(row):
+                res.append(row)
+                continue
+            re,im=numpy.ascontiguousarray(row.real),numpy.ascontiguousarray(row.imag)
+            scale=max(numpy.linalg.norm(re),numpy.linalg.norm(im))
+            if numpy.linalg.norm(re)>1e-12*scale:
+                res.append(re)
+            if numpy.linalg.norm(im)>1e-12*scale:
+                res.append(im)
+        return res[:ncv]
+
     def _vector_to_global_array(self,v:Any,parallel:bool)->NPComplexArray | NPFloatArray:
         """A distributed Vec as a full-length array on EVERY rank.
 
@@ -1693,17 +1719,10 @@ class SlepcEigenSolver(GenericEigenSolver):
             if v0 is not None:
                 # v0 arrives globally indexed (it is typically a previous eigenvector, which pyoomph
                 # keeps replicated); _create_petsc_vector slices out this rank's rows when parallel.
-                if len(v0.shape)==1:
-                    _v0=self._create_petsc_vector(v0,n,nrow_local,first_row,parallel)
-                    E.setInitialSpace(_v0)
+                ispace=[self._create_petsc_vector(row,n,nrow_local,first_row,parallel) for row in self._initial_space_rows(v0,ncv)]
+                E.setInitialSpace(ispace)
+                for _v0 in ispace:
                     _v0.destroy()
-                else:
-                    ispace=[]
-                    for i in range(min(v0.shape[0],ncv)):
-                        ispace.append(self._create_petsc_vector(v0[i,:],n,nrow_local,first_row,parallel))
-                    E.setInitialSpace(ispace)
-                    for _v0 in ispace:
-                        _v0.destroy()
 
             #print(dir(E))
             #exit()
