@@ -1144,6 +1144,13 @@ namespace pyoomph
     // shifts them), which is why the distributed branch of preferred_linear_solver_distribution does
     // not use them - it hands back the dof distribution, whose ranges respect the blocks anyway.
     std::vector<std::pair<int, int>> dof_ordering_blocks;
+    // Whether a REPLICATED run should keep its row split off the nodes (set by the PETSc solver when a
+    // block size is in play, see dev_docs/dof_ordering.md section 6), and the node blocks that split is
+    // snapped to: [first,last] of every node whose dofs are contiguous, ascending. Rebuilt at every
+    // assign_eqn_numbers while the flag is set; empty otherwise and on a distributed problem.
+    bool align_row_split_to_nodes = false;
+    std::vector<std::pair<int, int>> node_row_blocks;
+    void build_node_row_blocks();
     // Scratch for reorder_global_eqn_numbers, kept across calls so a renumbering does not reallocate
     // it on every adapt. perm[old_eqn] = new_eqn.
     std::vector<long> dof_permutation_buffer;
@@ -1162,6 +1169,15 @@ namespace pyoomph
     unsigned num_dof_ordering_specs() const { return (unsigned)dof_ordering_specs.size(); }
     // Row cut points (nproc+1 of them) that no dof-ordering block straddles, or empty for "no opinion".
     std::vector<unsigned> dof_ordering_row_cuts();
+    // The constant number of consecutive dofs per node among the dofs of `fields` (indices into
+    // get_global_field_names(); empty = every dof) whose equation numbers lie in
+    // [first_row, first_row+nrow_local), or 1 with the reason when there is none. collective: agree
+    // across the communicator (every rank must call). See dev_docs/dof_ordering.md section 6.3.
+    std::pair<unsigned, std::string> dof_block_size(const std::vector<int> &fields, unsigned first_row,
+                                                    unsigned nrow_local, bool collective);
+    void set_align_row_split_to_nodes(bool f) { align_row_split_to_nodes = f; }
+    bool get_align_row_split_to_nodes() const { return align_row_split_to_nodes; }
+    const std::vector<std::pair<int, int>> &get_node_row_blocks() const { return node_row_blocks; }
     const std::vector<std::pair<int, int>> &get_dof_ordering_blocks() const { return dof_ordering_blocks; }
     void set_dof_ordering_mode(const std::string &m) {
       if (m == dof_ordering_mode) return;

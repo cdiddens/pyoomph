@@ -20,6 +20,7 @@ The main author may be contacted at c.diddens@utwente.nl
 ================================================================================*/
 
 #include <limits>
+#include <climits>
 #include <memory>
 #include <cstring>
 #include "problem.hpp"
@@ -1310,6 +1311,170 @@ namespace pyoomph
 		return snap_cuts_to_blocks(dof_ordering_blocks, Communicator_pt->nproc(), nd);
 	}
 
+
+	// The dofs of every node, grouped. A node's dofs are its continuous values, the interface values a
+	// face element added to it, and its position if the mesh moves - in whatever Data they live. Element
+	// internal dofs (DG/DL/D0) are flagged instead: they belong to no node, so where they are among the
+	// dofs asked about there is no per-node block at all.
+	static void collect_node_dof_groups(oomph::Problem *prob, unsigned long n,
+										std::vector<const void *> &node_of_dof, std::vector<char> &internal)
+	{
+		node_of_dof.assign(n, NULL);
+		internal.assign(n, 0);
+		for (unsigned im = 0; im < prob->nsub_mesh(); im++)
+		{
+			pyoomph::Mesh *m = dynamic_cast<pyoomph::Mesh *>(prob->mesh_pt(im));
+			if (!m) continue;
+			m->visit_global_dofs([&](const Mesh::DofVisit &v)
+								 {
+									 if (v.eqn < 0 || (unsigned long)v.eqn >= n) return;
+									 const bool nodal = v.node && (v.kind == Mesh::DofKind::NodalPosition ||
+																   v.kind == Mesh::DofKind::NodalContinuous ||
+																   v.kind == Mesh::DofKind::NodalInterface);
+									 if (!nodal) { internal[v.eqn] = 1; return; }
+									 if (!node_of_dof[v.eqn]) node_of_dof[v.eqn] = (const void *)v.node;
+								 });
+		}
+	}
+
+	// Why not simply count the fields per node: the answer has to be exactly what PETSc will be told,
+	// and a wrong block size is accepted silently and only makes the solve slower (dof_ordering.md
+	// section 6.1, arm E). So this checks the actual equation numbers: within the range, the dofs asked
+	// about must fall into runs of one node each, every node in exactly one run, every run equally long
+	// and carrying the same fields in the same order. A node that straddles the range boundary (a
+	// replicated row split cutting through it) is a failure too, because the rank on each side would see
+	// a short block.
+	std::pair<unsigned, std::string> Problem::dof_block_size(const std::vector<int> &fields, unsigned first_row,
+															   unsigned nrow_local, bool collective)
+	{
+		unsigned bs = 0; // 0: this rank has no dofs to judge
+		std::string reason;
+		const unsigned long n = this->ndof();
+		const unsigned long lo = first_row, hi = (unsigned long)first_row + nrow_local;
+		if (hi > n)
+		{
+			bs = 1;
+			reason = "the matrix is larger than the dof vector (an augmented system)";
+		}
+		else if (n)
+		{
+			const std::vector<int> field_of_dof = this->get_dof_to_global_field_index_mapping();
+			std::vector<char> wanted(n, fields.empty() ? 1 : 0);
+			if (!fields.empty())
+			{
+				std::set<int> fs(fields.begin(), fields.end());
+				for (unsigned long e = 0; e < n; e++)
+					if (fs.count(field_of_dof[e])) wanted[e] = 1;
+			}
+			std::vector<const void *> node_of_dof;
+			std::vector<char> internal;
+			collect_node_dof_groups(this, n, node_of_dof, internal);
+
+			std::map<const void *, std::vector<unsigned long>> dofs_of_node; // the wanted dofs, all of them
+			for (unsigned long e = lo; e < hi && reason.empty(); e++)
+			{
+				if (!wanted[e]) continue;
+				if (internal[e]) reason = "an element-internal (DG/DL/D0) dof is among them, which belongs to no node";
+				else if (!node_of_dof[e]) reason = "a dof no mesh reports (e.g. a global or ODE unknown) is among them";
+				else dofs_of_node[node_of_dof[e]];
+			}
+			if (reason.empty() && !dofs_of_node.empty())
+			{
+				for (unsigned long e = 0; e < n; e++)
+					if (wanted[e] && node_of_dof[e])
+					{
+						std::map<const void *, std::vector<unsigned long>>::iterator it = dofs_of_node.find(node_of_dof[e]);
+						if (it != dofs_of_node.end()) it->second.push_back(e);
+					}
+				std::vector<int> first_fields;
+				std::set<const void *> seen;
+				const void *cur = NULL;
+				unsigned run = 0;
+				for (unsigned long e = lo; e <= hi && reason.empty(); e++)
+				{
+					const bool in = (e < hi) && wanted[e];
+					if (!in && e < hi) continue;
+					const void *nd = (e < hi) ? node_of_dof[e] : NULL;
+					if (nd == cur && e < hi) { run++; continue; }
+					if (cur)
+					{
+						const std::vector<unsigned long> &all = dofs_of_node[cur];
+						if (run != all.size())
+							reason = (all.front() < lo || all.back() >= hi)
+										 ? "the row split cuts through a node"
+										 : "a node's dofs are not consecutive among them";
+						else
+						{
+							std::vector<int> fs(all.size());
+							for (size_t k = 0; k < all.size(); k++) fs[k] = field_of_dof[all[k]];
+							if (!bs) { bs = run; first_fields = fs; }
+							else if (run != bs) reason = "nodes carry different numbers of them (e.g. a pressure only at the vertices, or a Dirichlet condition removed one component)";
+							else if (fs != first_fields) reason = "nodes carry them in different orders";
+						}
+					}
+					if (e == hi || !reason.empty()) break;
+					if (seen.count(nd)) { reason = "a node's dofs are not consecutive among them"; break; }
+					seen.insert(nd);
+					cur = nd;
+					run = 1;
+				}
+			}
+			if (!reason.empty()) bs = 1;
+		}
+#ifdef OOMPH_HAS_MPI
+		if (collective && Communicator_pt && Communicator_pt->nproc() > 1)
+		{
+			// A rank without dofs here does not vote. Ranks voting differently get 1.
+			int mine_min = bs ? (int)bs : INT_MAX, mine_max = (int)bs, gmin = 0, gmax = 0;
+			MPI_Allreduce(&mine_min, &gmin, 1, MPI_INT, MPI_MIN, Communicator_pt->mpi_comm());
+			MPI_Allreduce(&mine_max, &gmax, 1, MPI_INT, MPI_MAX, Communicator_pt->mpi_comm());
+			if (gmax == 0) bs = 0;
+			else if (gmin != gmax)
+			{
+				if (reason.empty()) reason = gmin == 1 ? "it fails on another rank" : "the ranks disagree about it";
+				bs = 1;
+			}
+			else bs = (unsigned)gmax;
+		}
+#endif
+		if (bs == 0) { bs = 1; if (reason.empty()) reason = "there are no such dofs"; }
+		return std::make_pair(bs, reason);
+	}
+
+	// The node blocks a replicated row split is snapped to when align_row_split_to_nodes is set.
+	void Problem::build_node_row_blocks()
+	{
+		node_row_blocks.clear();
+		if (!align_row_split_to_nodes || !Communicator_pt || Communicator_pt->nproc() < 2) return;
+#ifdef OOMPH_HAS_MPI
+		if (Problem_has_been_distributed) return; // each rank's range is whole nodes already
+#endif
+		const unsigned long n = this->ndof();
+		if (!n) return;
+		std::vector<const void *> node_of_dof;
+		std::vector<char> internal;
+		collect_node_dof_groups(this, n, node_of_dof, internal);
+		std::map<const void *, std::pair<long, long>> range; // min, max
+		std::map<const void *, long> count;
+		for (unsigned long e = 0; e < n; e++)
+		{
+			const void *nd = node_of_dof[e];
+			if (!nd) continue;
+			std::map<const void *, std::pair<long, long>>::iterator it = range.find(nd);
+			if (it == range.end()) range[nd] = std::make_pair((long)e, (long)e);
+			else { if ((long)e < it->second.first) it->second.first = (long)e; if ((long)e > it->second.second) it->second.second = (long)e; }
+			count[nd]++;
+		}
+		for (std::map<const void *, std::pair<long, long>>::iterator it = range.begin(); it != range.end(); ++it)
+		{
+			// Only a node whose dofs are contiguous makes a block; one whose are not cannot be kept whole
+			// by any cut, and the block size check refuses that numbering anyway. Singletons cannot be cut.
+			const long len = it->second.second - it->second.first + 1;
+			if (len > 1 && len == count[it->first]) node_row_blocks.push_back(std::make_pair((int)it->second.first, (int)it->second.second));
+		}
+		std::sort(node_row_blocks.begin(), node_row_blocks.end());
+	}
+
 	// Rewrites every equation number this problem owns through perm, and permutes Dof_pt to match.
 	//
 	// The Data enumeration mirrors synchronise_eqn_numbers()' bump loops rather than the field-aware
@@ -1425,6 +1590,7 @@ namespace pyoomph
 		//dirichlet_info.build_equation_to_value_map();
 		dirichlet_info.build_global_pinned_equation_set(this);
 	  }
+	  build_node_row_blocks();
 	  // The Jacobian sparsity pattern is a function of the equation numbering, which has just been
 	  // (re)assigned. This is the central invalidation point: mesh adaptation, remeshing, pinning and
 	  // Dirichlet changes all funnel through here. assign_eqn_numbers() is collective, so every MPI
@@ -5644,7 +5810,7 @@ namespace pyoomph
 		// oomph AssemblyHandler and never touch it (see get_proven_matrix_symmetry() below), so their
 		// row split is deliberately left exactly as it was.
 		const bool for_augmentation = (n_unaugmented_dofs != 0);
-		if (!for_condensation && !for_deflation && !for_augmentation && dof_ordering_blocks.empty()) return;
+		if (!for_condensation && !for_deflation && !for_augmentation && dof_ordering_blocks.empty() && !align_row_split_to_nodes) return;
 
 		if (Problem_has_been_distributed)
 		{
@@ -5654,7 +5820,10 @@ namespace pyoomph
 			// Unconditionally, NOT gated on Dist_problem_matrix_distribution: oomph's own default for that
 			// enum is Uniform_matrix_distribution (problem.cc, the constructor), not the "Default"
 			// heuristic, so consulting it would simply mean never asking for the dof distribution at all.
-			if (!for_condensation && !for_deflation && !for_augmentation) return; // a layout has nothing to add here; leave oomph's choice alone
+			// A layout has nothing to add here, but a block size does: oomph's uniform split cuts through
+			// nodes, and worse, hands a rank rows whose Data it does not hold, so it can neither judge their
+			// block nor say which field they belong to (a fieldsplit IS then silently misses them).
+			if (!for_condensation && !for_deflation && !for_augmentation && !align_row_split_to_nodes) return; // leave oomph's choice alone
 			dist_pt = new oomph::LinearAlgebraDistribution(this->dof_distribution_pt());
 			return;
 		}
@@ -5664,9 +5833,13 @@ namespace pyoomph
 		// claim this hook is for. The tracker produces the whole global system anyway and the handoff
 		// in get_jacobian() slices it to whatever the solver chose. Neither must drag the row split
 		// away from oomph's uniform one just by being switched on.
-		if (!for_condensation && dof_ordering_blocks.empty()) return;
+		if (!for_condensation && dof_ordering_blocks.empty() && node_row_blocks.empty()) return;
 		const unsigned nproc = Communicator_pt->nproc(), my_rank = Communicator_pt->my_rank();
-		std::vector<unsigned> cuts = for_condensation ? condensation_row_cuts() : dof_ordering_row_cuts();
+		// A dof layout's blocks before the node blocks of a block size: a layout's blocks are what the
+		// user asked to be kept whole, and with a nodal layout they ARE the node blocks.
+		std::vector<unsigned> cuts = for_condensation ? condensation_row_cuts()
+								   : (!dof_ordering_blocks.empty() ? dof_ordering_row_cuts()
+								   : snap_cuts_to_blocks(node_row_blocks, nproc, this->ndof()));
 		if (cuts.size() != nproc + 1) return;
 		dist_pt = new oomph::LinearAlgebraDistribution(Communicator_pt, cuts[my_rank],
 													   cuts[my_rank + 1] - cuts[my_rank], cuts[nproc]);

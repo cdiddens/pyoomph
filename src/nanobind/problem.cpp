@@ -960,6 +960,18 @@ void PyReg_Problem(nb::module_ &m)
 			 "The nproc+1 row cut points a replicated MPI run should split the Jacobian at so that no block of the active dof "
 			 "layout is cut through. Empty when there is no layout, fewer than two ranks, a distributed problem (where each "
 			 "rank's dofs are contiguous already), or when some block is longer than a rank's share.")
+		.def("_dof_block_size", [](pyoomph::Problem *self, std::vector<int> fields, unsigned first_row, unsigned nrow_local, bool collective)
+			 { return self->dof_block_size(fields, first_row, nrow_local, collective); },
+			 nb::arg("fields"), nb::arg("first_row"), nb::arg("nrow_local"), nb::arg("collective"),
+			 "(block_size, reason): the constant number of consecutive dofs per node among the dofs of the given global field "
+			 "indices (empty: all dofs) whose equations lie in [first_row, first_row+nrow_local), or (1, why not). With "
+			 "collective=True every rank must call it and they agree. See dev_docs/dof_ordering.md section 6.3.")
+		.def("_set_align_row_split_to_nodes", &pyoomph::Problem::set_align_row_split_to_nodes, nb::arg("flag"),
+			 "Whether a replicated MPI run keeps its Jacobian row split off the nodes, so that a block size can be declared. "
+			 "Takes effect at the next equation numbering.")
+		.def("_get_align_row_split_to_nodes", &pyoomph::Problem::get_align_row_split_to_nodes)
+		.def("_node_row_blocks", &pyoomph::Problem::get_node_row_blocks,
+			 "The [first,last] equation ranges of the nodes a replicated row split is kept off, for diagnostics and tests.")
 		.def("_dof_ordering_blocks", &pyoomph::Problem::get_dof_ordering_blocks,
 			 "The [first,last] equation ranges of the active dof layout's blocks, for diagnostics and tests.")
 		.def("_clear_dof_ordering_specs", &pyoomph::Problem::clear_dof_ordering_specs,

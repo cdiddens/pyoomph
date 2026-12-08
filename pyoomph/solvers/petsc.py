@@ -150,6 +150,10 @@ class PETSCSolver(GenericLinearSystemSolver):
         self.x:Any=None
 
         self._dofs_to_field_info=None
+        # Block sizes found for the current equation numbering, keyed by (fields, first_row, nrow_local);
+        # cleared at every reassignment. See _block_size_for.
+        self._block_size_cache:dict[tuple[tuple[int,...],int,int],int]={}
+        self._block_size_hint_given:bool=False
 
         # Keep the Mat (and the KSP built on it) across solves whenever the Jacobian sparsity pattern is
         # unchanged, updating only the values. This is what lets PETSc detect SAME_NONZERO_PATTERN and
@@ -340,7 +344,74 @@ class PETSCSolver(GenericLinearSystemSolver):
             return False
         return local
 
+    def _is_plain_direct_solve(self)->bool:
+        """A factorisation of the whole matrix (ksp preonly + lu/cholesky, no fieldsplit). A block size
+        buys such a solve nothing, so "auto" does not even look for one there."""
+        if self._field_split_required():
+            return False
+        opts=PETSc.Options().getAll() #type:ignore
+        pc=opts.get("pc_type") #type:ignore
+        if pc is None:
+            return not self._do_not_set_any_args  # setup_solver falls back to lu
+        return str(pc).lower() in ("lu","cholesky") #type:ignore
+
+    def _block_size_setting(self)->"str | int | None":
+        bs=getattr(self.problem,"petsc_block_size","auto")
+        if bs is None or bs=="auto":
+            return bs
+        if isinstance(bs,bool) or not isinstance(bs,int) or bs<1:
+            raise ValueError("problem.petsc_block_size must be None, 'auto' or a positive integer, not "+repr(bs))
+        return bs
+
+    def _block_size_for(self,fields:"list[int]",first_row:int,nrow_local:int,collective:bool,what:str)->int:
+        """The block size to declare for the dofs of ``fields`` (empty: all) in this row range: 1 for none.
+
+        The check is the C++ Problem::dof_block_size, which looks at the actual equation numbers: PETSc
+        accepts a wrong block size without complaint and only solves slower (dof_ordering.md 6.1), so
+        this never guesses. collective=True when the matrix lives on more than one rank: every rank
+        calls it and they agree.
+        """
+        setting=self._block_size_setting()
+        if setting is None:
+            return 1
+        if setting=="auto" and not fields and self._is_plain_direct_solve():
+            return 1
+        if nrow_local<=0 and not collective:
+            return 1
+        key=(tuple(fields),int(first_row),int(nrow_local))
+        if key in self._block_size_cache:
+            return self._block_size_cache[key]
+        bs,reason=self.problem._dof_block_size(list(fields),int(first_row),int(nrow_local),bool(collective))
+        if isinstance(setting,int) and not fields and bs!=setting:
+            raise RuntimeError("problem.petsc_block_size="+str(setting)+" does not hold for "+what+
+                               (": "+reason if reason else " (found "+str(bs)+")")+
+                               ". PETSc would accept it and solve slower; see dev_docs/dof_ordering.md section 6.")
+        if bs==1 and setting=="auto" and not self._block_size_hint_given and not self.problem.is_quiet() \
+                and self.problem.apply_Dirichlet_BCs_by_dof_removing and "different numbers" in reason \
+                and not self._is_plain_direct_solve():
+            self._block_size_hint_given=True
+            if get_mpi_rank()==0:
+                print("PETSc: no block size declared for "+what+", because "+reason+". If a Dirichlet "
+                      "condition pins only some components of a node, problem.apply_Dirichlet_BCs_by_dof_removing"
+                      "=False keeps those dofs and with them the block size.")
+        self._block_size_cache[key]=bs
+        return bs
+
+    def _matrix_block_size(self,n:int,first_row:int,nrow_local:int,collective:bool)->int:
+        # A system pyoomph built in Python (PeriodicDrivingResponse, the Lyapunov/Halley utilities) or an
+        # augmented one has its own row layout, so only a matrix exactly the size of the dof vector is
+        # taken to be laid out like the dofs.
+        if n!=self.problem.ndof():
+            return 1
+        return self._block_size_for([],first_row,nrow_local,collective,"the Jacobian")
+
     def _before_assigning_equation_numbers(self):
+        self._block_size_cache={}
+        # A replicated run splits the rows uniformly, which cuts through nodes and so rules out any
+        # block size; ask for a split kept off them whenever one may be declared. Only where it can
+        # matter: a plain direct solve gets no block size under "auto", and its split stays as it was.
+        setting=self._block_size_setting()
+        self.problem._set_align_row_split_to_nodes(setting is not None and (isinstance(setting,int) or not self._is_plain_direct_solve()))
         if self._dofs_to_field_info is not None:
             if len(self._dofs_to_field_info)>2:
                 for IS in self._dofs_to_field_info[2].values():                    
@@ -488,6 +559,17 @@ class PETSCSolver(GenericLinearSystemSolver):
                 #print("CHECKING ON RANK",v,get_mpi_rank(),mapping[indices])                
                 #print("PROCESSES ON RANK",v,get_mpi_rank(),mapping[process_indices(indices,v)])                
                 iset = PETSc.IS().createGeneral(process_indices(indices,v),comm=PETSc.COMM_WORLD) #type:ignore
+                if len(mergedindices)>1:
+                    # E.g. the velocity split of a Stokes problem: its dofs come per node (ux,uy), which is
+                    # what -fieldsplit_u_pc_type hypre needs to know, although the whole matrix has no
+                    # block size. Checked on this rank's rows, like the IS itself.
+                    # Collective exactly when the matrix is: solve_serial's COMM_SELF matrices under
+                    # mpirun are solved per rank with no collective at all.
+                    multi=self.petsc_mat.getComm().getSize()>1 #type:ignore
+                    lo,hi=self.petsc_mat.getOwnershipRange() #type:ignore
+                    sbs=self._block_size_for(sorted(mergedindices),lo,hi-lo,multi,"the field split '"+v+"'")
+                    if sbs>1:
+                        iset.setBlockSize(sbs) #type:ignore
                 field_is[v] = iset
                 if not self.problem.is_quiet():
                     print("  Field "+str(v)+": "+str(fields))
@@ -779,7 +861,9 @@ class PETSCSolver(GenericLinearSystemSolver):
             # rejects the global row_start ("size(I) is 809, expected 203" in linear_response_drum.py).
             # Solving it redundantly per rank is also what keeps the replicated problem replicated, and
             # it involves no collective, so it cannot deadlock against a rank that took another branch.
-            self.petsc_mat = PETSc.Mat().createAIJ(size=(n, n), csr=(colptr.astype(PETSc.IntType, copy=False), rowind.astype(PETSc.IntType, copy=False), values.astype(PETSc.ScalarType, copy=False)),comm=PETSc.COMM_SELF) #type:ignore
+            # A block size (problem.petsc_block_size) only where the numbering has one; see _block_size_for.
+            bs=self._matrix_block_size(n,0,n,collective=False)
+            self.petsc_mat = PETSc.Mat().createAIJ(size=(n, n), bsize=(bs if bs>1 else None), csr=(colptr.astype(PETSc.IntType, copy=False), rowind.astype(PETSc.IntType, copy=False), values.astype(PETSc.ScalarType, copy=False)),comm=PETSc.COMM_SELF) #type:ignore
 
             self.petsc_mat.setOption(PETSc.Mat.Option.NEW_NONZERO_ALLOCATION_ERR, False) #type:ignore
             # Force diagonal:
@@ -931,7 +1015,10 @@ class PETSCSolver(GenericLinearSystemSolver):
             # this is the only createAIJ in the file that was still passing them through unconverted --
             # so the distributed path disagreed with both the serial one and its own update call below.
             # On a matching build every conversion is a no-op returning the same view.
+            # Collective (every rank is here: rebuilding the Mat is a collective decision, see above).
+            bs=self._matrix_block_size(n,first_row,nrow_local,collective=True)
             self.petsc_mat = PETSc.Mat().createAIJ(size=((nrow_local, n), (nrow_local, n),), #type:ignore
+                                                   bsize=(bs if bs>1 else None),
                                                    csr=(row_start.astype(PETSc.IntType, copy=False), #type:ignore
                                                         col_index.astype(PETSc.IntType, copy=False), #type:ignore
                                                         values.astype(PETSc.ScalarType, copy=False))) #type:ignore
