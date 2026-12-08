@@ -1436,12 +1436,35 @@ namespace pyoomph
     // safe way round costs a fallback, never a wrong coordinate.
     //
     // It exists because refusing is legitimate here and two shapes do refuse: wedges and pyramids
-    // have no son->father map at all, and a TETRAHEDRON refuses when its father is a PYRAMID, since
+    // do not implement get_nodal_s_in_father (their map is in son_node_s_in_father below, which the
+    // interface topological ids do not use yet), and a TETRAHEDRON refuses when its father is a PYRAMID, since
     // the mixed red split is not the 1->8 tet map (see tet3d_nodal_s_in_father). That is why the
     // predicate is dynamic rather than a per-class constant. Callers that can degrade must ask first:
     // Mesh::assign_interface_topological_ids() did not, so refining any wedge or pyramid mesh aborted
     // the whole run inside actions_after_adapt() with a bare "Implement".
     virtual bool can_report_nodal_s_in_father() const { return false; }
+    // The father-local coordinate of son node l for EVERY shape, including the ones the virtual above
+    // refuses: a son of a pyramid (pyramid or tet) and a wedge son take it from the same
+    // son_vertices_in_father tables and C1 son shapes their build() places the nodes with; everything
+    // else asks get_nodal_s_in_father(). Returns false if neither route applies. Used to carry the
+    // discontinuous (DG/DL/D0) data across a split and a merge, see further_build().
+    bool son_node_s_in_father(const unsigned int &l, oomph::Vector<double> &sfather);
+    // The son -> father local map s_father = A s_son + c, least-squares fitted through all son nodes.
+    // Every isotropic split implemented here is affine, so the fit is exact; false if it is not (max
+    // residual above 1e-9) or if son_node_s_in_father() cannot answer. A is row-major dim x dim.
+    bool son_to_father_affine_map(std::vector<double> &A, std::vector<double> &c);
+    // Whether this element and its father hold their DL/D0 data in a tensor tree whose restriction
+    // formulas in further_build()/rebuild_from_sons() apply (lines, and quads/bricks under a quad/octree).
+    // Everything else - triangles, tets, wedges, pyramids, a brick of a mixed forest - goes through the
+    // affine map above.
+    bool discontinuous_data_uses_tensor_tree_transfer(const BulkElementBase *father) const;
+    // Split: the DL data `iindex` at history level t of this son, fitted at the son's nodes to the father's
+    // field through the affine map (A, c). Exact, since both bases and the map are affine.
+    void set_DL_from_father_affine(BulkElementBase *father, unsigned iindex, unsigned t, const std::vector<double> &A, const std::vector<double> &c);
+    // Merge: the DL/D0 data of this father at history level t as the L2 projection of its sons' fields,
+    // integrated with each son's own scheme in the reference measure. Exact for a field the father can
+    // represent, and it conserves the integral (the constant is in every DL basis).
+    void set_discontinuous_data_from_sons_projection(unsigned t);
     // Inverse of the above for a SIMPLEX son of a simplex father: given a father-local coordinate,
     // returns this son's own local coordinate for the same point, or false if the point lies
     // outside this son. See the .cpp; used by restore_orphaned_interior_nodes.

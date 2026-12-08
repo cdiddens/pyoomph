@@ -2724,6 +2724,10 @@ namespace oomph
         else Shared_edge_node_registry[reg_key] = created_node_pt;
       }
     }
+    // As RefineableTElement<2>::build does: the element-specific part of the split (pyoomph's
+    // BulkElementBase::further_build: the discontinuous DG/DL/D0 data, the root stamp, the son's size).
+    // It used to be skipped for tets, which then came out of every refinement with those fields zero.
+    further_build();
   }
 
   //====================================================================

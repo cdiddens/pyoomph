@@ -130,16 +130,274 @@ namespace pyoomph
 		}
 	}
 
-	// Called by oomph-lib's tree-based mesh refinement right after a son element has been created
-	// from a father (bisection/quadsection/octsection) and its nodes set up, to transfer this
-	// element type's own data down to the son: initial element size (halved/quartered/eighthed
-	// depending on binary/quad/octree), non-nodal coordinates for elements whose nodal dimension
-	// exceeds their local dimension, and every non-continuous field storage (DG, DL, D0) which
-	// oomph-lib's generic node-based interpolation cannot handle. DG and constant/D0 fields are
-	// just evaluated at the son's local coordinate mapped into the father; DL storage (assumed to
-	// hold a constant + linear-gradient representation, one value plus one gradient component per
-	// spatial direction) is transferred using the standard oomph-lib "restrict to child octant"
-	// formulas (value +/- 0.5*gradient per split direction, gradient halved).
+	bool BulkElementBase::son_node_s_in_father(const unsigned int &l, oomph::Vector<double> &sfather)
+	{
+		oomph::Tree *my_tree = this->tree_pt();
+		if (!my_tree || !my_tree->father_pt()) return false;
+		oomph::GeneralisedElement *father = my_tree->father_pt()->object_pt();
+		const int son_type = my_tree->son_type();
+		oomph::Vector<double> s_son(this->dim(), 0.0);
+		// A son of a pyramid, pyramid or tet: exactly the map of build_as_pyramid_son.
+		if (dynamic_cast<oomph::RefineablePyramidElement *>(father))
+		{
+			oomph::Vector<oomph::Vector<double>> sv;
+			oomph::RefineablePyramidElement::son_vertices_in_father(son_type, sv);
+			this->local_coordinate_of_node(l, s_son);
+			sfather.assign(3, 0.0);
+			if (dynamic_cast<oomph::RefineablePyramidElement *>(this) && s_son[2] >= 1.0 - 1e-9)
+			{
+				for (unsigned d = 0; d < 3; d++) sfather[d] = sv[4][d]; // the apex, where the C1 shape is singular
+				return true;
+			}
+			oomph::Shape gpsi(sv.size());
+			this->shape_at_s_C1(s_son, gpsi);
+			for (unsigned k = 0; k < sv.size(); k++)
+				for (unsigned d = 0; d < 3; d++) sfather[d] += gpsi[k] * sv[k][d];
+			return true;
+		}
+		// A wedge son: exactly the map of RefineableWedgeElement::build.
+		if (dynamic_cast<oomph::RefineableWedgeElement *>(this) && dynamic_cast<oomph::RefineableWedgeElement *>(father))
+		{
+			oomph::Vector<oomph::Vector<double>> sv;
+			oomph::RefineableWedgeElement::son_vertices_in_father(son_type, sv);
+			this->local_coordinate_of_node(l, s_son);
+			const double l1 = 1.0 - s_son[0] - s_son[1];
+			const double w[6] = {l1 * (1 - s_son[2]), s_son[0] * (1 - s_son[2]), s_son[1] * (1 - s_son[2]),
+								 l1 * s_son[2], s_son[0] * s_son[2], s_son[1] * s_son[2]};
+			sfather.assign(3, 0.0);
+			for (unsigned k = 0; k < 6; k++)
+				for (unsigned d = 0; d < 3; d++) sfather[d] += w[k] * sv[k][d];
+			return true;
+		}
+		if (!this->can_report_nodal_s_in_father()) return false;
+		this->get_nodal_s_in_father(l, sfather);
+		return true;
+	}
+
+	// Solves the small dense n x n system M x = b in place (b becomes x), Gaussian elimination with
+	// partial pivoting. False if M is singular to working precision.
+	static bool solve_small_dense_system(std::vector<double> &M, std::vector<double> &b, unsigned n)
+	{
+		double scale = 0.0;
+		for (double v : M) scale = std::max(scale, std::fabs(v));
+		if (scale == 0.0) return false;
+		for (unsigned c = 0; c < n; c++)
+		{
+			unsigned piv = c;
+			for (unsigned r = c + 1; r < n; r++)
+				if (std::fabs(M[r * n + c]) > std::fabs(M[piv * n + c])) piv = r;
+			if (std::fabs(M[piv * n + c]) < 1e-13 * scale) return false;
+			if (piv != c)
+			{
+				for (unsigned q = 0; q < n; q++) std::swap(M[c * n + q], M[piv * n + q]);
+				std::swap(b[c], b[piv]);
+			}
+			for (unsigned r = c + 1; r < n; r++)
+			{
+				const double f = M[r * n + c] / M[c * n + c];
+				if (f == 0.0) continue;
+				for (unsigned q = c; q < n; q++) M[r * n + q] -= f * M[c * n + q];
+				b[r] -= f * b[c];
+			}
+		}
+		for (int r = (int)n - 1; r >= 0; r--)
+		{
+			double acc = b[r];
+			for (unsigned q = r + 1; q < n; q++) acc -= M[r * n + q] * b[q];
+			b[r] = acc / M[r * n + r];
+		}
+		return true;
+	}
+
+	bool BulkElementBase::son_to_father_affine_map(std::vector<double> &A, std::vector<double> &c)
+	{
+		const unsigned dim = this->dim();
+		const unsigned nb = dim + 1; // basis [s_0, ..., s_{dim-1}, 1]
+		const unsigned nn = this->nnode();
+		std::vector<std::vector<double>> ss(nn), sf(nn);
+		for (unsigned j = 0; j < nn; j++)
+		{
+			oomph::Vector<double> s, f;
+			if (!this->son_node_s_in_father(j, f)) return false;
+			this->local_coordinate_of_node(j, s);
+			ss[j].assign(s.begin(), s.begin() + dim);
+			sf[j].assign(f.begin(), f.begin() + dim);
+		}
+		// Normal equations, shared by all dim right-hand sides.
+		std::vector<double> N(nb * nb, 0.0);
+		for (unsigned j = 0; j < nn; j++)
+			for (unsigned p = 0; p < nb; p++)
+				for (unsigned q = 0; q < nb; q++)
+					N[p * nb + q] += (p < dim ? ss[j][p] : 1.0) * (q < dim ? ss[j][q] : 1.0);
+		A.assign(dim * dim, 0.0);
+		c.assign(dim, 0.0);
+		for (unsigned i = 0; i < dim; i++)
+		{
+			std::vector<double> M(N), rhs(nb, 0.0);
+			for (unsigned j = 0; j < nn; j++)
+				for (unsigned p = 0; p < nb; p++) rhs[p] += (p < dim ? ss[j][p] : 1.0) * sf[j][i];
+			if (!solve_small_dense_system(M, rhs, nb)) return false;
+			for (unsigned q = 0; q < dim; q++) A[i * dim + q] = rhs[q];
+			c[i] = rhs[dim];
+		}
+		for (unsigned j = 0; j < nn; j++)
+			for (unsigned i = 0; i < dim; i++)
+			{
+				double v = c[i];
+				for (unsigned q = 0; q < dim; q++) v += A[i * dim + q] * ss[j][q];
+				if (std::fabs(v - sf[j][i]) > 1e-9) return false;
+			}
+		return true;
+	}
+
+	static double small_determinant(const std::vector<double> &A, unsigned dim)
+	{
+		if (dim == 1) return A[0];
+		if (dim == 2) return A[0] * A[3] - A[1] * A[2];
+		return A[0] * (A[4] * A[8] - A[5] * A[7]) - A[1] * (A[3] * A[8] - A[5] * A[6]) + A[2] * (A[3] * A[7] - A[4] * A[6]);
+	}
+
+	// The reference volume of an element, as its own integration scheme sees it.
+	static double reference_volume(oomph::FiniteElement *el)
+	{
+		double v = 0.0;
+		oomph::Integral *ip = el->integral_pt();
+		for (unsigned k = 0; k < ip->nweight(); k++) v += ip->weight(k);
+		return v;
+	}
+
+	// The fraction of the father's reference volume a son occupies, |det A| Vref_son / Vref_father. 1/nsons for
+	// every equal split, 1/8 and 1/16 for the sub-pyramids and tets of a pyramid.
+	static double son_volume_fraction(BulkElementBase *son, BulkElementBase *father, const std::vector<double> &A)
+	{
+		return std::fabs(small_determinant(A, son->dim())) * reference_volume(son) / reference_volume(father);
+	}
+
+	bool BulkElementBase::discontinuous_data_uses_tensor_tree_transfer(const BulkElementBase *father) const
+	{
+		if (dynamic_cast<oomph::BinaryTree *>(Tree_pt)) return true; // [1, s] and [1, 2s-1] are both centred
+		if (!dynamic_cast<oomph::QuadTree *>(Tree_pt) && !dynamic_cast<oomph::OcTree *>(Tree_pt)) return false;
+		return dynamic_cast<const oomph::QElementBase *>(this) && dynamic_cast<const oomph::QElementBase *>(father);
+	}
+
+	void BulkElementBase::set_DL_from_father_affine(BulkElementBase *father, unsigned iindex, unsigned t, const std::vector<double> &A, const std::vector<double> &c)
+	{
+		const unsigned dim = this->dim();
+		oomph::Data *mine = this->internal_data_pt(iindex);
+		oomph::Data *fd = father->internal_data_pt(iindex);
+		const unsigned nm = mine->nvalue(), nmf = fd->nvalue();
+		std::vector<double> M(nm * nm, 0.0), b(nm, 0.0);
+		oomph::Shape psi(nm), psif(nmf);
+		for (unsigned j = 0; j < this->nnode(); j++)
+		{
+			oomph::Vector<double> s, sf(dim, 0.0);
+			this->local_coordinate_of_node(j, s);
+			for (unsigned i = 0; i < dim; i++)
+			{
+				sf[i] = c[i];
+				for (unsigned q = 0; q < dim; q++) sf[i] += A[i * dim + q] * s[q];
+			}
+			father->shape_at_s_DL(sf, psif);
+			double f = 0.0;
+			for (unsigned l = 0; l < nmf; l++) f += psif[l] * fd->value(t, l);
+			this->shape_at_s_DL(s, psi);
+			for (unsigned p = 0; p < nm; p++)
+			{
+				b[p] += psi[p] * f;
+				for (unsigned q = 0; q < nm; q++) M[p * nm + q] += psi[p] * psi[q];
+			}
+		}
+		if (!solve_small_dense_system(M, b, nm))
+			throw_runtime_error("Cannot fit the DL field of a son element: its nodes do not determine the DL basis");
+		for (unsigned l = 0; l < nm; l++) mine->set_value(t, l, b[l]);
+	}
+
+	void BulkElementBase::set_discontinuous_data_from_sons_projection(unsigned t)
+	{
+		const JITFuncSpec_Table_FiniteElement_t *functable = jitcode->get_func_table();
+		const unsigned dim = this->dim();
+		const unsigned DL_offset = functable->info_DL.internal_offset_new;
+		const unsigned nDL = functable->info_DL.numfields, nD0 = functable->info_D0.numfields;
+		const unsigned nsons = Tree_pt->nsons();
+		std::vector<BulkElementBase *> sons(nsons);
+		std::vector<std::vector<double>> son_A(nsons), son_c(nsons);
+		std::vector<double> frac(nsons);
+		for (unsigned is = 0; is < nsons; is++)
+		{
+			sons[is] = dynamic_cast<BulkElementBase *>(Tree_pt->son_pt(is)->object_pt());
+			if (!sons[is] || !sons[is]->son_to_father_affine_map(son_A[is], son_c[is]))
+				throw_runtime_error("Cannot merge the discontinuous fields of the sons: no affine son -> father map for element type " + std::string(typeid(*this).name()));
+			frac[is] = son_volume_fraction(sons[is], this, son_A[is]);
+		}
+
+		for (unsigned iindex = DL_offset; iindex < DL_offset + nDL; iindex++)
+		{
+			oomph::Data *mine = this->internal_data_pt(iindex);
+			const unsigned nm = mine->nvalue();
+			std::vector<double> M(nm * nm, 0.0), b(nm, 0.0);
+			oomph::Shape psi(nm);
+			for (unsigned is = 0; is < nsons; is++)
+			{
+				BulkElementBase *son = sons[is];
+				oomph::Data *sd = son->internal_data_pt(iindex);
+				const unsigned nms = sd->nvalue();
+				oomph::Shape psis(nms);
+				const double jac = std::fabs(small_determinant(son_A[is], dim));
+				oomph::Integral *ip = son->integral_pt();
+				for (unsigned k = 0; k < ip->nweight(); k++)
+				{
+					oomph::Vector<double> s(dim), sf(dim);
+					for (unsigned i = 0; i < dim; i++) s[i] = ip->knot(k, i);
+					for (unsigned i = 0; i < dim; i++)
+					{
+						sf[i] = son_c[is][i];
+						for (unsigned q = 0; q < dim; q++) sf[i] += son_A[is][i * dim + q] * s[q];
+					}
+					son->shape_at_s_DL(s, psis);
+					double f = 0.0;
+					for (unsigned l = 0; l < nms; l++) f += psis[l] * sd->value(t, l);
+					this->shape_at_s_DL(sf, psi);
+					const double w = ip->weight(k) * jac;
+					for (unsigned p = 0; p < nm; p++)
+					{
+						b[p] += w * psi[p] * f;
+						for (unsigned q = 0; q < nm; q++) M[p * nm + q] += w * psi[p] * psi[q];
+					}
+				}
+			}
+			if (!solve_small_dense_system(M, b, nm))
+				throw_runtime_error("Cannot project the sons' DL field onto the father element");
+			for (unsigned l = 0; l < nm; l++) mine->set_value(t, l, b[l]);
+		}
+
+		// D0: the volume-weighted mean, each son's share weighted by frac^-exponent, the inverse of the
+		// frac^exponent that further_build() scales a son by - so a split followed by a merge is the identity.
+		for (unsigned iD0 = 0; iD0 < nD0; iD0++)
+		{
+			const unsigned iindex = DL_offset + nDL + iD0;
+			const double ex = functable->discontinuous_refinement_exponents[functable->info_D0.buffer_offset_basebulk + iD0];
+			double av = 0.0;
+			for (unsigned is = 0; is < nsons; is++)
+				av += frac[is] * pow(frac[is], -ex) * sons[is]->internal_data_pt(iindex)->value(t, 0);
+			this->internal_data_pt(iindex)->set_value(t, 0, av);
+		}
+	}
+
+	// Called at the end of every son's build(), once its nodes are set up, to transfer this element
+	// type's own data down to the son: the root stamp, the initial element size, non-nodal coordinates
+	// for elements whose nodal dimension exceeds their local dimension, and every non-continuous field
+	// storage (DG, DL, D0) which oomph-lib's generic node-based interpolation cannot handle. DG fields
+	// are evaluated at the son's nodes mapped into the father; D0 is copied (times volume_fraction^exponent).
+	// DL on lines, quads and bricks uses the "restrict to child octant" formulas (value +/- 0.5*gradient
+	// per split direction, gradient halved), which are right only for a basis centred on s=0 and a tensor
+	// split. Every other shape - triangles, tets, wedges, pyramids, including a tet son of a pyramid -
+	// samples the father's field at the son's nodes through the affine son -> father map and fits it in
+	// the son's own basis, which is exact (see set_DL_from_father_affine).
+	//
+	// oomph-lib's own Q-element builds call this; the builds written for pyoomph (RefineableTElement<3>,
+	// RefineableWedgeElement, build_as_pyramid_son, build_as_brick_son) must call it themselves - all
+	// four used not to, so those sons came out of every refinement with their DG/DL/D0 data zero.
+	// dev_docs/dirichlet_parameter_derivative.md §2.3.
 	void BulkElementBase::further_build()
 	{
 
@@ -177,6 +435,30 @@ namespace pyoomph
 		oomph::BinaryTree *binarytree_pt = dynamic_cast<oomph::BinaryTree *>(Tree_pt);
 		oomph::OcTree *octree_pt = dynamic_cast<oomph::OcTree *>(Tree_pt);
 		int nsons = this->tree_pt()->father_pt()->nsons();
+		const bool father_is_pyramid = (dynamic_cast<oomph::RefineablePyramidElement *>(father) != nullptr);
+
+		// Triangles, tets, wedges, pyramids: the DL/D0 data goes through the affine son -> father map
+		// rather than the tensor-tree formulas below. The map is also what sizes the son (a tet of a pyramid
+		// is 1/16 of it, a sub-pyramid 1/8, so 1/nsons is wrong there).
+		const bool tensor_transfer = this->discontinuous_data_uses_tensor_tree_transfer(father);
+		// The son integrates like its father - unless it is a tet of a pyramid, which must keep a tet scheme.
+		if (father_is_pyramid && !dynamic_cast<oomph::RefineablePyramidElement *>(this))
+		{
+			if (functable->integration_order)
+				this->set_integration_order(functable->integration_order);
+		}
+		else
+			this->set_integration_scheme(father->integral_pt());
+		std::vector<double> affine_A, affine_c;
+		double volume_fraction = 1.0 / nsons;
+		if (!tensor_transfer)
+		{
+			if (!this->integral_pt() || !father->integral_pt())
+				throw_runtime_error("Cannot carry the discontinuous fields onto a son element without integration schemes");
+			if (!this->son_to_father_affine_map(affine_A, affine_c))
+				throw_runtime_error("Cannot carry the discontinuous fields onto a son element: no affine son -> father map for element type " + std::string(typeid(*this).name()));
+			volume_fraction = son_volume_fraction(this, father, affine_A);
+		}
 
 		this->set_nlagrangian_and_ndim(this->jitcode->get_func_table()->lagr_dim, this->jitcode->get_func_table()->nodal_dim);
 
@@ -184,9 +466,13 @@ namespace pyoomph
 			internal_data_pt(i)->set_time_stepper(node_pt(0)->time_stepper_pt(), false);
 
 
-		if (binarytree_pt)
+		if (!tensor_transfer)
 		{
-			initial_cartesian_nondim_size = 0.5 * father->initial_cartesian_nondim_size;			
+			initial_cartesian_nondim_size = volume_fraction * father->initial_cartesian_nondim_size;
+		}
+		else if (binarytree_pt)
+		{
+			initial_cartesian_nondim_size = 0.5 * father->initial_cartesian_nondim_size;
 		}
 		else if (quadtree_pt)
 		{
@@ -224,8 +510,9 @@ namespace pyoomph
 				auto * space_info=functable->present_dg_spaces[i_space];
 				for (unsigned l=0;l<this->get_eleminfo()->nnode_of_space[space_info->space_index];l++)
 				{
-					oomph::Vector<double> sfather,father_data;				
-					this->get_nodal_s_in_father(space_node_to_elem[space_info->space_index][l], sfather);
+					oomph::Vector<double> sfather,father_data;
+					if (!this->son_node_s_in_father(space_node_to_elem[space_info->space_index][l], sfather))
+						throw_runtime_error("Cannot carry a DG field onto a son element: no son -> father map for element type " + std::string(typeid(*this).name()));
 					father->get_DG_fields_at_s(space_info->space_index,t,sfather,father_data);
 					for (unsigned iindex=0;iindex<space_info->numfields;iindex++)
 					{
@@ -239,14 +526,21 @@ namespace pyoomph
 			unsigned DL_offset=functable->info_DL.internal_offset_new;
 			for (unsigned int iindex = DL_offset; iindex < DL_offset+functable->info_DL.numfields; iindex++)
 			{
-				if (binarytree_pt)
+				if (!tensor_transfer)
+				{
+					// Every DL basis is affine in s, and so is the son -> father map, so the father's field is
+					// affine in the son's coordinates and the son's DL basis represents it exactly: sample it at
+					// the son's nodes and fit. Exact on every shape, whatever the basis' centring.
+					this->set_DL_from_father_affine(father, iindex, t, affine_A, affine_c);
+				}
+				else if (binarytree_pt)
 				{
 					using namespace oomph::BinaryTreeNames;
 					int son_type = binarytree_pt->son_type();
 					if (son_type == L)
 						internal_data_pt(iindex)->set_value(t, 0, father->internal_data_pt(iindex)->value(t, 0) - 0.5 * father->internal_data_pt(iindex)->value(t, 1));
 					else if (son_type == R)
-						internal_data_pt(iindex)->set_value(t, 0, father->internal_data_pt(iindex)->value(0) + 0.5 * father->internal_data_pt(iindex)->value(t, 1));
+						internal_data_pt(iindex)->set_value(t, 0, father->internal_data_pt(iindex)->value(t, 0) + 0.5 * father->internal_data_pt(iindex)->value(t, 1));
 					for (unsigned j = 1; j < internal_data_pt(iindex)->nvalue(); j++)
 						internal_data_pt(iindex)->set_value(t, j, father->internal_data_pt(iindex)->value(t, j) / 2);
 				}
@@ -295,7 +589,7 @@ namespace pyoomph
 						internal_data_pt(iindex)->set_value(t, 0, father->internal_data_pt(iindex)->value(t, 0) + sx + sy + sz);					
 				}
 				else
-					internal_data_pt(iindex)->set_value(t, 0, father->internal_data_pt(iindex)->value(t, 0)); // TODO: Correct interpolation here, i.e. e.g for Triangle and 3d
+					throw_runtime_error("Unreachable: a tensor-tree DL transfer without a binary, quad or oct tree");
 			}
 
 			unsigned iD0=0;
@@ -304,13 +598,14 @@ namespace pyoomph
 				double factor = 1;
 				if (functable->discontinuous_refinement_exponents[functable->info_D0.buffer_offset_basebulk + iD0] != 0.0) // TODO: Consider on DL as well
 				{
-					factor = pow(nsons, -functable->discontinuous_refinement_exponents[functable->info_D0.buffer_offset_basebulk + iD0]);
+					// 1/nsons is the son's share of the father; the volume fraction says the same for an equal
+					// split and is right for a pyramid's unequal one too.
+					factor = pow(volume_fraction, functable->discontinuous_refinement_exponents[functable->info_D0.buffer_offset_basebulk + iD0]);
 				}
 				internal_data_pt(iindex)->set_value(t, 0, factor * father->internal_data_pt(iindex)->value(t, 0));
 				iD0++;
 			}
 		}
-		this->set_integration_scheme(father->integral_pt());
 		this->ensure_external_data();
 	}
 
@@ -519,7 +814,8 @@ namespace pyoomph
 						for (unsigned int in=0;in<Nn;in++)
 						{
 							oomph::Vector<double> s;				
-							son->get_nodal_s_in_father(son_space_node_to_elem[in], s);
+							if (!son->son_node_s_in_father(son_space_node_to_elem[in], s))
+								throw_runtime_error("Cannot merge a DG field of the sons: no son -> father map for element type " + std::string(typeid(*son).name()));
 							oomph::Node * my_node=this->get_node_at_local_coordinate(s);
 							if (my_node)
 							{
@@ -553,7 +849,19 @@ namespace pyoomph
 		}
 
 		// DL and D0 fields and initial size
-		if (quadtree_pt)
+		BulkElementBase *first_son = (Tree_pt->nsons() ? dynamic_cast<BulkElementBase *>(Tree_pt->son_pt(0)->object_pt()) : NULL);
+		if (first_son && !first_son->discontinuous_data_uses_tensor_tree_transfer(this))
+		{
+			// Triangles, tets, wedges, pyramids: an L2 projection through the affine son -> father maps, rather
+			// than the tensor-tree formulas below (which on a triangle read the sons as quadrants, and on a
+			// pyramid looked at 8 of its 10 sons).
+			for (unsigned t = 0; t < node_pt(0)->time_stepper_pt()->ntstorage(); t++)
+				this->set_discontinuous_data_from_sons_projection(t);
+			initial_cartesian_nondim_size = 0;
+			for (unsigned ison = 0; ison < Tree_pt->nsons(); ison++)
+				initial_cartesian_nondim_size += dynamic_cast<BulkElementBase *>(Tree_pt->son_pt(ison)->object_pt())->initial_cartesian_nondim_size;
+		}
+		else if (quadtree_pt)
 		{
 			using namespace oomph::QuadTreeNames;
 			for (unsigned t = 0; t < node_pt(0)->time_stepper_pt()->ntstorage(); t++)
@@ -1156,6 +1464,9 @@ namespace pyoomph
 					pn->set_refinement_generating_key(std::vector<std::pair<oomph::Node *, long long>>(reg_key.begin(), reg_key.end()));
 			}
 		}
+		// The element-specific part of the split (the discontinuous DG/DL/D0 data, the root stamp, the son's
+		// size), as oomph-lib's own builds end with. It used to be skipped for every pyramid and tet-of-a-pyramid son.
+		this->further_build();
 	}
 
 	// Fill this element as a son of a brick father in a MIXED forest (see the header). Mirrors
@@ -1349,6 +1660,9 @@ namespace pyoomph
 					pn->set_refinement_generating_key(std::vector<std::pair<oomph::Node *, long long>>(reg_key.begin(), reg_key.end()));
 			}
 		}
+		// The element-specific part of the split (the discontinuous DG/DL/D0 data, the root stamp, the son's
+		// size), as oomph-lib's own builds end with. It used to be skipped for every brick-of-a-mixed-forest son.
+		this->further_build();
 	}
 
 	///////////////////////////////

@@ -568,6 +568,10 @@ const double PyramidGaussC2::Weight[27] =
           pn->set_refinement_generating_key(std::vector<std::pair<oomph::Node *, long long>>(reg_key.begin(), reg_key.end()));
       }
     }
+    // The element-specific part of the split (pyoomph's BulkElementBase::further_build: the discontinuous
+    // DG/DL/D0 data, the root stamp, the son's size), as oomph-lib's own builds end. It used to be skipped
+    // here, so a wedge came out of every refinement with those fields zero.
+    further_build();
   }
 
   //====================================================================

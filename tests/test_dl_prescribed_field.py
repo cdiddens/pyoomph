@@ -40,8 +40,7 @@
 # local_coord_is_valid(), which those elements did not implement, so initialise() raised an
 # OomphException for either condition. They implement it now (wedges_and_pyramids.hpp).
 #
-# Not covered here: carrying a DL field through a REFINEMENT. On every element without a tensor tree
-# (triangles, tets, wedges, pyramids) further_build() still copies only the constant from the father.
+# Carrying a DL field through a refinement and a coarsening is tested in test_dl_refinement_transfer.py.
 
 import sys
 import os
