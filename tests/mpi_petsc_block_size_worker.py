@@ -44,12 +44,19 @@ from petsc4py import PETSc  # type:ignore
 from pyoomph.generic.mpi import get_mpi_rank, get_mpi_nproc, get_mpi_sum
 from block_size_cases import Beam, Cavity
 
-_AMG = dict(ksp_type="cg", ksp_rtol=1e-10, ksp_norm_type="unpreconditioned", pc_type="hypre",
-            pc_hypre_type="boomeramg")
+# BoomerAMG where PETSc has hypre, else PETSc's own GAMG. Both coarsen per node once the block size is
+# declared. The fallback is not cosmetic: the nightly runs pytest against the complex PETSc build, which
+# has no hypre, and with a hypre-only skip every test here went unrun there (2026-12-09). GAMG measured
+# 42 -> 30 iterations on the N=6 beam of the payoff test, BoomerAMG 20 -> 12 at N=8.
+if PETSc.Sys.hasExternalPackage("hypre"):
+    _AMG_PC = dict(pc_type="hypre", pc_hypre_type="boomeramg")
+else:
+    _AMG_PC = dict(pc_type="gamg")
+_AMG = dict(ksp_type="cg", ksp_rtol=1e-10, ksp_norm_type="unpreconditioned", **_AMG_PC)
 _STOKES = dict(ksp_type="fgmres", ksp_rtol=1e-10, ksp_atol=1e-12, pc_type="fieldsplit",
                pc_fieldsplit_type="schur", pc_fieldsplit_schur_fact_type="full",
                pc_fieldsplit_schur_precondition="selfp", fieldsplit_u_ksp_type="preonly",
-               fieldsplit_u_pc_type="hypre", fieldsplit_u_pc_hypre_type="boomeramg",
+               **{"fieldsplit_u_" + k: v for k, v in _AMG_PC.items()},
                fieldsplit_p_ksp_type="preonly", fieldsplit_p_pc_type="jacobi")
 
 

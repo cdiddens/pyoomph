@@ -7,11 +7,11 @@
   ],
   "pattern": "'massfrac_water': ([-\\d.eE+]+), 'massfrac_air': ([-\\d.eE+]+)"
  },
- "stdout:(?m)^\\(([-\\d.eE+]+)\\)\\*meter\\*\\*\\(-3\\)\\*kilogram": {
+ "stdout:(?m)^\\(([-\\d.eE+]+)\\)\\*(?:meter\\*\\*\\(-3\\)\\*kilogram|kilogram\\*meter\\*\\*\\(-3\\))": {
   "kind": "stdout",
   "matches": [
    [1.1896288300208944]
   ],
-  "pattern": "(?m)^\\(([-\\d.eE+]+)\\)\\*meter\\*\\*\\(-3\\)\\*kilogram"
+  "pattern": "(?m)^\\(([-\\d.eE+]+)\\)\\*(?:meter\\*\\*\\(-3\\)\\*kilogram|kilogram\\*meter\\*\\*\\(-3\\))"
  }
 }

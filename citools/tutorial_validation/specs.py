@@ -1585,7 +1585,10 @@ VALIDATION: "dict[str,list]" = {
       Stdout(r"'massfrac_water': ([-\d.eE+]+), 'massfrac_air': ([-\d.eE+]+)"),
       # (?m) because the module matches with re.finditer and no MULTILINE flag, so a bare ^ would
       # anchor to the start of the whole output and quietly match nothing at all.
-      Stdout(r"(?m)^\(([-\d.eE+]+)\)\*meter\*\*\(-3\)\*kilogram"),
+      # Either order of the unit factors: GiNaC orders them by the symbols' serials, which move whenever
+      # pyoomph creates another symbol before the units (2026-12-09: 390 load-time codegen symbols turned
+      # second**(-2)*kilogram into kilogram*second**(-2) - the same number, printed the other way round).
+      Stdout(r"(?m)^\(([-\d.eE+]+)\)\*(?:meter\*\*\(-3\)\*kilogram|kilogram\*meter\*\*\(-3\))"),
   ],
   "Multicomponent_Flow/insoluble_surfactant_definition.py": [
       # Another script with no Problem: it defines a surfactant and prints its equation of state.
@@ -1595,14 +1598,14 @@ VALIDATION: "dict[str,list]" = {
       # The third line is the state EVALUATED at a condition, 0.06999979028348837657 N/m, which is
       # a number and is the one thing here worth pinning: it exercises the whole chain from the
       # registered definition through the unit algebra to a float.
-      Stdout(r"(?m)^\(([-\d.eE+]+)\)\*second\*\*\(-2\)\*kilogram$"),
+      Stdout(r"(?m)^\(([-\d.eE+]+)\)\*(?:second\*\*\(-2\)\*kilogram|kilogram\*second\*\*\(-2\))$"),
   ],
   "Multicomponent_Flow/soluble_surfactants.py": [
       # The soluble counterpart, same shape and same reasoning: the evaluated surface tension,
       # 0.06971774159219308997 N/m. Worth having both, because the pair is the comparison the
       # tutorial is making - the soluble isotherm gives a slightly lower tension at the same
       # condition, and a regression that collapsed one onto the other would show up here.
-      Stdout(r"(?m)^\(([-\d.eE+]+)\)\*second\*\*\(-2\)\*kilogram$"),
+      Stdout(r"(?m)^\(([-\d.eE+]+)\)\*(?:second\*\*\(-2\)\*kilogram|kilogram\*second\*\*\(-2\))$"),
   ],
   "Multicomponent_Flow/oscillating_bubble.py": [
       # Clean bubble driven by the far-field pressure. The file holds the simulated radius next to
@@ -2063,8 +2066,16 @@ VALIDATION: "dict[str,list]" = {
   "Plotting_Interface/plotting_eigenmodes.py": [
       # The fold with its eigenmodes drawn, on a finer mesh than the other two: 59893 dofs, the only
       # script in this chapter over the 40000-dof MPI guidance, so it runs on its own in that pass.
-      Evolution("hexfold.txt", match="rows",
-                reason="a continuation, so the first column does not grow"),
+      # h_rms (column_2) gets an atol of its own. Along this branch it is steep in gamma (0.32 at the fold
+      # down to 0.11 over a 9 % change of gamma), and under mpirun -n 4 the fold tracker pins gamma only to
+      # ~1e-6 relative - Newton stops at residuals ~1e-7. Measured 2026-12-09, three runs of one build and
+      # one of its parent: gamma moved by up to 9e-07 relative and h_rms by up to 3.1e-06 absolute between
+      # runs; the nightly that day was 6.1e-06 off the reference at h_rms=0.2176, against a default
+      # tolerance of 5.4e-06 there. So the default could only pass by luck. 2e-05 is 3x the worst seen
+      # and 6e-05 of the column's range; gamma and delta keep the default.
+      Evolution("hexfold.txt", match="rows", column_atol={"column_2": 2e-5},
+                reason="a continuation, so the first column does not grow; h_rms is steep in the "
+                       "fold parameter, which mpirun pins only to ~1e-6"),
       # The same augmented state and the same unnamed null-eigenvector group as
       # kuramoto_sivanshinsky_bifurcation.py above, at this mesh: n = 29947 = 29946 components plus
       # the continuation unknown, max exactly gamma (0.2789130702), ndof = 59893 = 29946 + 29946 + 1.
