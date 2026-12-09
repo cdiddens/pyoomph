@@ -3232,16 +3232,24 @@ class NormalFormCalculator:
                 cHzeta_dot=lambda x: numpy.conj(0.5*self.Hpair(zeta,numpy.conj(x)))
                 R01=-numpy.array(self.problem.get_parameter_derivative(param))
                 u=numpy.array(self.problem.get_current_dofs()[0])
-                psi001=self.la_solve(L,-R01) # TODO: This must be checked
-                av=-self.dJdp_dot(param,zeta)
-                av = av + 2 * Hzeta_dot(psi001) # TODO: This must be checked
+                # BifurcationKit's R2 is B/2, and Hzeta_dot(x) is MINUS R2(zeta,x): Hpair contracts the
+                # Hessian of the residual, and the residual is -F. In the cubic terms of b below that
+                # sign enters twice and cancels; here it enters once. So a = <R11(zeta) + 2 R2(zeta,
+                # psi001), zeta*> is av MINUS 2*Hzeta_dot(psi001). It was a plus, which gave
+                # Re(a) = -1.5 on the Brusselator instead of the exact dRe(lambda)/dB = 1/2 -- and with it
+                # the wrong side for the orbit (psign) whenever the base state moves with the parameter.
+                psi001=self.la_solve(L,-R01)          # psi001 = -L^{-1} R01
+                av=-self.dJdp_dot(param,zeta)         # R11(zeta) = d/dp (dF/du) zeta
+                av = av - 2 * Hzeta_dot(psi001)
                 a = numpy.vdot(av, zeta_star)
             
             
                 R20 = Hzeta_dot(zeta)
                 psi200 = self.la_solve((2j*omega*M-L), R20)
+                # psi110 = -L^{-1} 2 R2(zeta, conj zeta): the 2 was missing, which made psi110 half of
+                # it. (The sign of Hzeta_dot again cancels against the one in bv1.)
                 R20 =  Hzeta_dot(czeta)
-                psi110 = self.la_solve(L, -R20)        
+                psi110 = self.la_solve(L, -2*R20)
             
                 # Third order term is a mess
                 def R3(dx1,dx2,dx3):
@@ -3264,31 +3272,20 @@ class NormalFormCalculator:
                 
                     outr =  R3(dx1r, dx2r, dx3r) - R3(dx1r, dx2i, dx3i) - R3(dx1i, dx2r, dx3i) - R3(dx1i, dx2i, dx3r)
                     outi =  R3(dx1r, dx2r, dx3i) + R3(dx1r, dx2i, dx3r) +R3(dx1i, dx2r, dx3r) - R3(dx1i, dx2i, dx3i)
-                    return (outr+1j*outi)/12
+                    # R3 = C/6, BifurcationKit's convention. It was /12, which halved the cubic term.
+                    return (outr+1j*outi)/6
 
             
             
-                # OPEN, with numbers rather than a bare TODO. Cross-checked against
-                # get_hopf_lyapunov_coefficient, which is an independent implementation of the same
-                # coefficient in Kuznetsov's invariant normalisation, ga = Re(b)/omega0 (see
-                # dev_docs/hopf_normal_form.md section 1). Measured on tests/hopf_lyapunov_worker.py:
-                #
-                #   case                     quadratic terms   ga*omega0 / b
-                #   ODE normal form, m=1,2   exactly zero      2.000000
-                #   Brusselator, A=1.5       dominant          0.99984
-                #   Brusselator, A=1.0       Re() cancels      2.2918
-                #
-                # So it is NOT one constant, and the old TODO's guess ("the quadratic terms") is at odds
-                # with the first row, where they are identically zero and b is still exactly half. Do not
-                # "fix" it by a factor: that makes row 1 right and row 2 wrong.
-                #
-                # What is NOT broken is the prediction, and that is why nothing caught this. On the ODE
-                # case the exact amplitude equation is m*rdot = mu*r + sigma*r^3, so with a unit-norm
-                # eigenvector (r = sqrt(2)*|z|) the true coefficient is 2*sigma/m while b comes out as
-                # sigma/m -- and perturbation_predictor below divides by 2*Re(b) where the normal form
-                # says Re(b), so the two errors cancel and the predicted orbit radius is exactly
-                # sqrt(-dp/sigma). Changing either alone breaks it.
-                bv1=Hzeta_dot(psi110)
+                # b = <2 R2(zeta,psi110) + 2 R2(conj zeta,psi200) + 3 R3(zeta,zeta,conj zeta), zeta*>,
+                # BifurcationKit's form of Kuznetsov's c1 = 1/2 <p, C(q,q,qb) + 2B(q,h11) + B(qb,h20)>.
+                # It used to be off by a DIFFERENT factor in each term -- 4 on B(q,h11) (a 2 missing in
+                # psi110 and another in bv1), 2 on C (R3 divided by 12), right on B(qb,h20) -- which is
+                # why its ratio to get_hopf_lyapunov_coefficient's ga*omega0 wandered from case to case
+                # (2 with no quadratic terms, 0.92 and 0.67 on the Brusselator). Now Re(b) = ga*omega0
+                # to round-off on all of them; see tests/test_hopf_normal_form.py and
+                # dev_docs/branch_switching.md.
+                bv1=2*Hzeta_dot(psi110)
                 bv2=cHzeta_dot(psi200)
                 bv3=third_order(lambda d1,d2,d3:R3(d1,d2,d3), zeta,zeta,czeta)
                 bv =  bv1 +  2*bv2 + 3 * bv3
@@ -3303,6 +3300,12 @@ class NormalFormCalculator:
                     a=a
                     b=b
                     zeta=numpy.conj(zeta)
+                    # ...and czeta with it. It was left at the old conjugate, i.e. equal to the new
+                    # zeta, so the predictor's zeta*e^{i wt} + czeta*e^{-i wt} became 2cos(wt)*zeta: a
+                    # standing oscillation through the base state instead of the orbit. Only reached
+                    # when the eigensolver returns the -i*omega member of the pair (SLEPc under MPI
+                    # does, the built-in solver does not), which is why nothing saw it.
+                    czeta=numpy.conj(zeta)
             
                 # Nontrivial solution: A*exp(I*omega_l*t) where
                 #   A**2*b + a*dp - I*omega + I*omega0=0
@@ -3330,11 +3333,10 @@ class NormalFormCalculator:
                 res["zeta"]=zeta
                 res["param_predictor"]=lambda dp : psign*abs(dp)
                 res["omega_predictor"]=lambda dp : omega+ numpy.imag(a)*dp - numpy.real(a)*numpy.imag(b)*dp/numpy.real(b) 
-                # The 2 in the denominator is not the textbook |z| = sqrt(-Re(a)*dp/Re(b)); it is the
-                # other half of the open factor recorded above, and it makes the predicted radius come
-                # out exactly right on the case where the exact orbit is known. See the block above
-                # before touching either.
-                res["perturbation_predictor"]=lambda dp,omegat: u+numpy.sqrt(numpy.abs(numpy.real(a)*dp/(2*numpy.real(b))))*numpy.real(zeta*numpy.exp(1j*omegat)+czeta*numpy.exp(-1j*omegat))
+                # The textbook amplitude |z| = sqrt(-Re(a)*dp/Re(b)). It used to divide by 2*Re(b),
+                # which compensated exactly for the halved cubic term of b on a cubic-only system and
+                # for nothing else.
+                res["perturbation_predictor"]=lambda dp,omegat: u+numpy.sqrt(numpy.abs(numpy.real(a)*dp/numpy.real(b)))*numpy.real(zeta*numpy.exp(1j*omegat)+czeta*numpy.exp(-1j*omegat))
                 return res
             
             
