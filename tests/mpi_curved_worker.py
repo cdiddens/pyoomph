@@ -87,12 +87,15 @@ def _solve(kind, level, outdir, load_balance=False):
     with _CurvedProblem(kind, level) as problem:
         problem.set_output_directory(os.path.join(outdir, "out_" + kind + ("_lb" if load_balance else "")))
         problem.max_refinement_level = level + 1
-        # The supported way to load-balance: pyoomph does it inside the initial adaption. (Calling
-        # Problem.load_balance() by hand afterwards dies in generate_interface_elements with "bulkmesh
-        # was not set" -- identically with and without curved entities, so that is a separate,
-        # pre-existing defect and not what this is testing. See dev_docs 22.2.)
-        problem.call_load_balance_in_initial_adaption = load_balance
+        # By hand, after initialise(). The flag path (call_load_balance_in_initial_adaption) never got
+        # here: the field these cases start from is not refined by the initial adaption, which then
+        # stops before reaching load_balance() -- so this case used to pass without balancing anything.
+        # A by-hand call always runs the full rebuild: every mesh regenerated from its template (macro
+        # elements included), refined back and redistributed, which is the question asked here.
+        # load_balance() itself is covered by tests/test_mpi_load_balance.py.
         problem.initialise()
+        if load_balance:
+            problem.load_balance()
         problem.solve()
         mesh = problem.get_mesh("domain")
         bidx = mesh.get_boundary_index(problem._bname)

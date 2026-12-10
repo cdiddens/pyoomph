@@ -381,6 +381,20 @@ namespace pyoomph
 
 		// --- Partition-independent addressing, for state files (dev_docs/distributed_state_files.md) ---
 		void assign_global_base_element_indices();            // number the roots; must run before distribute()
+		// Forget this mesh's halo/haloed/shared lookup scheme. oomph's Mesh::distribute() APPENDS to it
+		// and only clears it when pruning, so a mesh that goes into a second distribute() without
+		// having been rebuilt (an ODE mesh in Problem.load_balance()) would carry the first one's lists
+		// alongside the new ones.
+		void clear_halo_lookup_schemes()
+		{
+#ifdef OOMPH_HAS_MPI
+			Root_halo_element_pt.clear();
+			Root_haloed_element_pt.clear();
+			Halo_node_pt.clear();
+			Haloed_node_pt.clear();
+			Shared_node_pt.clear();
+#endif
+		}
 		std::vector<long> get_element_structural_keys();      // (root index, packed tree path) per element
 		// Order two elements the same way on every rank: by root index, then by the refinement path
 		// read root->leaf. <0 if a comes first, >0 if b does, 0 if it cannot be decided (the base

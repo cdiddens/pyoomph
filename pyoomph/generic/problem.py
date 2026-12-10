@@ -5651,6 +5651,17 @@ class Problem(_pyoomph.Problem):
                     print(msg)
                 return
             ensure_pymetis_available()
+            # What load_balance() has to rebuild: oomph-lib's Problem::load_balance() deletes the meshes and
+            # asks build_mesh() (i.e. _build_mesh) for "the state the problem was in when it was first
+            # distributed" - here, whole and uniformly refined. That is each mesh's template (a remesh
+            # replaces it) and its uniform level (initialise() refines before distributing, coupled domains
+            # only to their common level), so both are recorded at the moment it is true.
+            self._mesh_state_at_distribution={}
+            for _name,_m in self._meshdict.items():
+                if isinstance(_m,MeshFromTemplateBase):
+                    # Uniform here (oomph refuses to distribute anything else), so any element's level is it.
+                    _levels=[e.refinement_level() for e in _m.elements()] if _m.refinement_possible() else []
+                    self._mesh_state_at_distribution[_name]=(_m._templatemesh,max(_levels) if _levels else 0)
             # Unknowns on the interior-facet skeleton ARE supported here, in every discontinuous space
             # including the nodal ones (D1/D2/D1TB/D2TB): a facet shared by two ranks is owned by the
             # one that assembles it, and setup_interior_facet_halo_scheme() makes the other holder's
@@ -12110,6 +12121,90 @@ Patrick E. Farrell, Ásgeir Birkisson & Simon W. Funke, https://arxiv.org/pdf/14
 
 
     # Called from load_balance
+    def _build_mesh(self):
+        """Rebuild every bulk mesh from its template, as it was when the problem was first distributed.
+
+        Not dead code, however it looks from Python: oomph-lib's Problem::load_balance() calls the
+        virtual build_mesh(), whose pyoomph override dispatches here through the nanobind trampoline.
+        oomph has flushed the sub-meshes by then (and, for pyoomph, kept the old mesh objects alive), and
+        afterwards refines the fresh meshes to the pruned level and redistributes them. Removing this as
+        "uncalled" (fc330c45) made every load_balance() die in the C++ base class.
+
+        Each new mesh takes the old one as previous_mesh, which carries the adaptivity settings over and
+        rebuilds the interface meshes against the new bulk mesh. ODE meshes are not distributed, so they
+        are kept as they are; rebuild_global_mesh_from_list() adds them back.
+        """
+        # The same replacement force_remesh() does for a remeshed domain: the new mesh takes over the
+        # old one's generated code (and the template domain's element code) and gets its interface
+        # elements generated against it -- otherwise each InterfaceMesh is left without the bulk mesh
+        # it rebuilds from, which is the "bulkmesh was not set" load_balance() used to die with.
+        # Built from the template and at the uniform level recorded in distribute(): oomph matches the
+        # elements it receives by their number in the base mesh it distributed, so anything else hands
+        # it a different mesh (measured: a null element and a segfault on two coupled domains, which
+        # distribute at their common initial level 1, when this rebuilt them at level 0).
+        state=getattr(self,"_mesh_state_at_distribution",None)
+        if state is None:
+            raise RuntimeError("load_balance() needs a problem that was distributed by distribute()")
+        uniform_levels:dict[str,int]={}
+        new_meshes:dict[str,"MeshFromTemplate1d | MeshFromTemplate2d | MeshFromTemplate3d"]={}
+        for meshname,eqtree in self._equation_system.get_children().items():
+            if eqtree._is_ode():
+                continue
+            oldmesh=self._meshdict.get(meshname,None)
+            if oldmesh is None or meshname not in state:
+                raise RuntimeError("Cannot rebuild the mesh of domain '"+meshname+"' for load balancing: it was not there when the problem was distributed")
+            assert isinstance(oldmesh,(MeshFromTemplate1d,MeshFromTemplate2d,MeshFromTemplate3d))
+            template,uniform_levels[meshname]=state[meshname]
+            newmesh=MeshFromTemplate(self,template,meshname,eqtree,previous_mesh=oldmesh)
+            newmesh._initial_uniform_refinement_level=oldmesh._initial_uniform_refinement_level
+            self._meshdict[meshname]=newmesh
+            new_meshes[meshname]=newmesh
+            assert oldmesh._codegen is not None and oldmesh._codegen._code is not None
+            oldmesh._codegen._mesh=newmesh
+            oldmesh._codegen._code._exchange_mesh(newmesh)
+            newmesh._construct_after_remesh()
+            # Whole and unrefined here, exactly as before the first distribute(); the base element
+            # numbers are what the state files and the refinement signatures address elements by.
+            newmesh.assign_global_base_element_indices()
+            for tree_depth in range(3):
+                newmesh._generate_interface_elements(tree_depth)
+            newmesh._tracers=oldmesh._tracers
+            for _,tracercoll in newmesh._tracers.items():
+                tracercoll._set_mesh(newmesh)
+        # The ODE meshes are kept, not rebuilt, so they still carry the first distribute()'s state into
+        # the redistribution that follows this call. Two parts of it, both of which lost the ODE's dof:
+        # * the halo marks on the element and its internal data (see _redistribute_after_remeshing() for
+        #   the same reset and what goes wrong without it);
+        # * the mesh's halo/haloed lookup lists, which distribute() appends to rather than replaces. With
+        #   the old lists left in, the previous owner kept "sending" its halo copy's equation number
+        #   (unnumbered, i.e. -1) to the new owner, which overwrote its own and saw the value as pinned.
+        for _m in self._meshdict.values():
+            if isinstance(_m,ODEStorageMesh):
+                _m.get_element().set_halo_owner(-1)
+                _m._clear_halo_lookup_schemes()
+        # oomph has flushed the sub-meshes AND deleted the global mesh (mesh_pt()==0) before calling
+        # this, so the global mesh is BUILT, not rebuilt: rebuild_global_mesh() dereferences the
+        # deleted one. The interface-mesh list still names the old meshes and is refilled.
+        self._interfacemeshes=[]
+        self.rebuild_global_mesh_from_list(rebuild=False)
+        # RefineToLevel, RefineMaxElementSize & co. live on the mesh object, so the new meshes have none:
+        # without this the first adapt after a load_balance() unrefined everything they had asked for
+        # (measured: 214 dofs -> 81 on two coupled domains). Registering may raise the stored initial
+        # level to the requested one, which is not what was distributed, so that is put back.
+        initial_levels={n:m._initial_uniform_refinement_level for n,m in new_meshes.items()}
+        self._reregister_refinement_directives(new_meshes)
+        for n,m in new_meshes.items():
+            m._initial_uniform_refinement_level=initial_levels[n]
+        if any(l>0 for l in uniform_levels.values()):
+            # The same uniform refinement initialise() does before distributing.
+            self.actions_before_adapt()
+            for meshname,lvl in uniform_levels.items():
+                for _ in range(lvl):
+                    self._meshdict[meshname].refine_uniformly()
+            self.relink_external_data()
+            self.actions_after_adapt()
+        self.invalidate_cached_mesh_data()
+
     def load_balance(self):
         if not self.is_distributed():
             return
@@ -12122,8 +12217,6 @@ Patrick E. Farrell, Ásgeir Birkisson & Simon W. Funke, https://arxiv.org/pdf/14
         self.setup_interior_facet_halo_scheme()
         self.actions_after_remeshing()
         self.reapply_boundary_conditions()
-        print("After load balance, we have",self.nsub_mesh(),"submeshes, and the mesh dict keys are: "+str(self._meshdict.keys()))
-        print("ON PROC",get_mpi_rank(),self.ndof(),self.nsub_mesh(),self.mesh_pt(0).nelement()) #type:ignore
         
         
         

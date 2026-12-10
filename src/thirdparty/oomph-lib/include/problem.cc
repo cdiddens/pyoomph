@@ -17540,6 +17540,21 @@ namespace oomph
   /// is set to true and doc various bits of data (mainly for debugging)
   /// in directory specified by DocInfo object.
   //==========================================================================
+  //FOR PYOOMPH: The load-balancing code below takes "is a RefineableElement" to mean "sits in a
+  // refinement tree". pyoomph's ODE elements (BulkElementODE0d) are RefineableElements through
+  // pyoomph's common element base but are never put into a tree, so tree_pt() is null and every
+  // stick_leaves_into_vector() on them segfaulted. Such an element is its own root with no
+  // leaves - exactly the non-refineable case - so it is routed there.
+  namespace
+  {
+    RefineableElement* load_balance_tree_element_pt(GeneralisedElement* el_pt)
+    {
+      RefineableElement* ref_el_pt = dynamic_cast<RefineableElement*>(el_pt);
+      if (ref_el_pt != 0 && ref_el_pt->tree_pt() == 0) return 0;
+      return ref_el_pt;
+    }
+  } // namespace
+
   void Problem::load_balance(
     DocInfo& doc_info,
     const bool& report_stats,
@@ -19243,7 +19258,7 @@ namespace oomph
 
           // Is it a refineable element?
           RefineableElement* ref_root_el_pt =
-            dynamic_cast<RefineableElement*>(root_el_pt);
+            load_balance_tree_element_pt(root_el_pt); //FOR PYOOMPH: tree-less refineables, see above
           if (ref_root_el_pt != 0)
           {
             // Get all leaves associated with this base/root element
@@ -19589,7 +19604,7 @@ namespace oomph
             // Is it a root element? (It is, trivially, if it's not refineable)
             //------------------------------------------------------------------
             RefineableElement* ref_el_pt =
-              dynamic_cast<RefineableElement*>(el_pt);
+              load_balance_tree_element_pt(el_pt); //FOR PYOOMPH: tree-less refineables, see above
             if (ref_el_pt == 0)
             {
               // Not refineable so add element itself
@@ -20061,7 +20076,7 @@ namespace oomph
           {
             // Is it refineable? No!
             RefineableElement* ref_el_pt =
-              dynamic_cast<RefineableElement*>(el_pt);
+              load_balance_tree_element_pt(el_pt); //FOR PYOOMPH: tree-less refineables, see above
             if (ref_el_pt == 0)
             {
               // The element is not refineable - stick a zero in refinement_info

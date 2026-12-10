@@ -134,10 +134,11 @@ def test_distributed_curved_boundaries_stay_exact(nproc, tmp_path):
 
 
 def test_curved_boundaries_survive_load_balancing(tmp_path):
-    # load_balance() redistributes the mesh after the initial adaption, so it raises the same question
-    # distribute() did: whether anything a macro element depends on is invalidated by moving elements
-    # between ranks. dev_docs 19.4 left it untested; it is covered here, on the path pyoomph actually
-    # uses (call_load_balance_in_initial_adaption).
+    # load_balance() rebuilds every mesh from its template and redistributes it, so it raises the same
+    # question distribute() did: whether anything a macro element depends on is invalidated by moving
+    # elements between ranks. Called by hand after initialise() (see mpi_curved_worker.py): this case
+    # used to go through call_load_balance_in_initial_adaption, which never balanced anything here
+    # because the initial adaption did not refine.
     results = _run(_KINDS_2D + _KINDS_3D, 2, tmp_path, load_balance=True)
     for kind in _KINDS_2D + _KINDS_3D:
         assert kind in results, "no result for " + kind

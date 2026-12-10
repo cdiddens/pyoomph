@@ -858,3 +858,19 @@ leads to get_coordinates_on_boundary dereferencing a map entry that does not exi
 The map is now deleted and the pointer reset when the last entry goes, which is what the destructor
 and the Boundaries_pt branch already do.
 Upstream equivalent: none; upstream has the same asymmetry.
+
+##########################################################################
+problem.cc (Changed on 10th December 2026, load balancing treats a RefineableElement without a tree as
+non-refineable):
+Problem::get_data_to_be_sent_during_load_balancing, send_data_to_be_sent_during_load_balancing and
+get_flat_packed_refinement_pattern_for_load_balancing take "dynamic_cast<RefineableElement*> succeeds" to
+mean the element sits in a refinement tree, and call tree_pt()->stick_leaves_into_vector() (or
+root_element_pt()) on it. pyoomph's ODE element (BulkElementODE0d) is a RefineableElement through
+pyoomph's common element base but is never put into a tree, so tree_pt() is null and every
+Problem::load_balance() with an ODE in the problem segfaulted there. Such an element is its own root
+with no leaves, which is exactly the non-refineable branch, so the three casts now go through
+load_balance_tree_element_pt(), which returns null for a tree-less RefineableElement.
+Measured: "mpirun -n 2 --distribute" with an ODE domain, load_balance() by hand -> segfault in
+Tree::stick_leaves_into_vector(this=0x0); with the change the run matches the undistributed one.
+See pyoomph_release dev_docs/load_balancing.md.
+Upstream equivalent: none; upstream has no tree-less RefineableElements.

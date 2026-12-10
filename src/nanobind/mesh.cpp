@@ -633,11 +633,19 @@ void PyReg_Mesh(nb::module_ &m)
 			 {
 			#ifdef OOMPH_HAS_MPI
 			// owner<0 clears the halo mark (this rank owns the element), otherwise this copy becomes a
-			// halo of the one on rank `owner`.
+			// halo of the one on rank `owner`. The element's internal Data follows it: oomph's
+			// Mesh::distribute() marks the internal data of every halo element halo, but nothing ever
+			// marks it non-halo again, so an element whose ownership moved kept data that claimed the
+			// OLD owner - and a dof nobody numbered (an ODE's, after load_balance()).
 			if (owner<0) self->set_nonhalo();
 			else self->set_halo((unsigned)owner);
+			for (unsigned k = 0; k < self->ninternal_data(); k++)
+			{
+				if (owner<0) self->internal_data_pt(k)->set_nonhalo();
+				else self->internal_data_pt(k)->set_halo((unsigned)owner);
+			}
 			#endif
-			}, nb::arg("owner"), "In parallel (MPI) runs, declare who owns this element: -1 makes the calling process the owner, any other value marks this copy as a halo of the element on that process")
+			}, nb::arg("owner"), "In parallel (MPI) runs, declare who owns this element and its internal data: -1 makes the calling process the owner, any other value marks this copy as a halo of the element on that process")
 		.def("set_must_be_kept_as_halo", [](oomph::GeneralisedElement *self,bool halo)
 			 {
 			#ifdef OOMPH_HAS_MPI
@@ -1282,6 +1290,10 @@ void PyReg_Mesh(nb::module_ &m)
 			 { m->generate_interface_elements(bn, im->mesh(), jitcode); }), nb::arg("boundary_name"), nb::arg("interface_mesh"), nb::arg("jitcode"), "Creates interface elements attached to the given boundary of this (bulk) mesh, using the given compiled equation code, and adds them to the given interface mesh")
 		.def("is_mesh_distributed",mesh_method([](pyoomph::Mesh *m)
 			 { return m->is_mesh_distributed(); }), "Returns whether this mesh is distributed across multiple MPI processes")
+		.def("_clear_halo_lookup_schemes",mesh_method([](pyoomph::Mesh *m)
+			 { m->clear_halo_lookup_schemes(); }),
+			 "Forget the halo/haloed/shared element and node lists of this mesh. Only for a mesh that is about to be distributed "
+			 "again without having been rebuilt: oomph's distribute() appends to these lists rather than replacing them")
 		.def("assign_global_base_element_indices",mesh_method([](pyoomph::Mesh *m)
 			 { m->assign_global_base_element_indices(); }),
 			 "Numbers this mesh's root (base) elements in their current order and stores the number on the elements themselves. "
