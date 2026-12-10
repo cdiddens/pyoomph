@@ -195,3 +195,139 @@ def test_two_coupled_domains(tmp_path, kind, eq):
         for key in q:
             if key.startswith("obs_"):
                 assert _close(r[key], q[key], rel=1e-10), (key, r[key], q[key])
+
+
+# ---------------------------------------------------------------------------------------------------
+# Automatic balancing: run(load_balance=...)
+# ---------------------------------------------------------------------------------------------------
+
+def _same_result(r, ref, rel=1e-11):
+    assert r["ndof"] == ref["ndof"], (r["ndof"], ref["ndof"])
+    for key in ref:
+        if key.startswith("obs_") or (key == "y" and ref["y"] is not None):
+            assert _close(r[key], ref[key], rel), (key, r[key], ref[key])
+
+
+@pytest.mark.parametrize("kwargs", [{"every": 0}, {"every": 1.5}, {"every": True}, {"max_imbalance": 1}, {"max_imbalance": 0.5}])
+def test_invalid_options(kwargs):
+    from pyoomph import LoadBalancing
+    with pytest.raises(ValueError):
+        LoadBalancing(**kwargs)
+
+
+def test_argument_of_run():
+    from pyoomph import LoadBalancing
+    for off in (False, None):
+        assert LoadBalancing.from_argument(off) is None
+    on = LoadBalancing.from_argument(True)
+    assert (on.every, on.max_imbalance) == (10, 1.25)
+    for wrong in (1, 1.5, "yes", {"every": 3}):
+        with pytest.raises(TypeError):
+            LoadBalancing.from_argument(wrong)
+
+
+def test_auto_serial_is_a_no_op(tmp_path):
+    ref = _run(tmp_path / "ref", "--case", "auto")[0]
+    r = _run(tmp_path / "lb", "--case", "auto", "--mode", "auto", "--every", 1, "--max_imbalance", 0)[0]
+    assert r["num_balances"] == 0 and r["imbalance"] == 1
+    _same_result(r, ref, rel=0)
+
+
+@pytest.fixture(scope="module")
+def serial_auto(tmp_path_factory):
+    return _run(tmp_path_factory.mktemp("lb_auto_serial"), "--case", "auto")[0]
+
+
+@pytest.mark.slow
+@_SKIP_MPI
+def test_auto_replicated_is_a_no_op(tmp_path, serial_auto):
+    for r in _run(tmp_path, "--case", "auto", "--mode", "auto", "--every", 1, "--max_imbalance", 0, nproc=2):
+        assert r["num_balances"] == 0 and r["imbalance"] == 1
+        _same_result(r, serial_auto)
+
+
+@pytest.mark.slow
+@_SKIP_MPI
+@pytest.mark.parametrize("nproc", [2, 3])
+def test_auto_balances_when_needed(tmp_path, serial_auto, nproc):
+    off = _run(tmp_path / "off", "--case", "auto", nproc=nproc, distribute=True)
+    on = _run(tmp_path / "on", "--case", "auto", "--mode", "auto", "--max_imbalance", 1.2, nproc=nproc, distribute=True)
+    for r, q in zip(on, off):
+        assert r["distributed"] and q["num_balances"] == 0  # off by default
+        assert 1 <= r["num_balances"] <= 3 and r["num_balances"] == on[0]["num_balances"]
+        assert r["imbalance"] < q["imbalance"]
+        _same_result(r, serial_auto)
+        _same_result(q, serial_auto)
+
+
+@pytest.mark.slow
+@_SKIP_MPI
+@pytest.mark.parametrize("extra,expected", [
+    (["--mode", "default"], (1, 1)),                                            # every=10 of 20 steps
+    (["--mode", "auto", "--every", 5, "--max_imbalance", 0], (3, 3)),            # before steps 6, 11, 16
+    (["--mode", "auto", "--every", 4, "--max_imbalance", 0, "--chunks", 20], (4, 4)),  # 20 run() calls
+    (["--mode", "auto", "--every", 1, "--max_imbalance", 5], (0, 0)),            # never bad enough
+    (["--mode", "auto", "--every", 1, "--max_imbalance", 1.0001], (1, 6)),       # unreachable: no thrashing
+], ids=["default", "every", "chunks", "tolerant", "unreachable"])
+def test_auto_options(tmp_path, extra, expected):
+    n = [r["num_balances"] for r in _run(tmp_path, "--case", "auto", *extra, nproc=2, distribute=True)]
+    assert len(set(n)) == 1 and expected[0] <= n[0] <= expected[1], (n, expected)
+
+
+@pytest.mark.slow
+@_SKIP_MPI
+def test_auto_with_adaptive_time_steps(tmp_path):
+    """The error estimate is made of history values, so the same steps mean that they survived."""
+    ref = _run(tmp_path / "ref", "--case", "auto", "--temporal_error", 1e-3)[0]
+    for r in _run(tmp_path / "lb", "--case", "auto", "--temporal_error", 1e-3, "--mode", "auto", "--max_imbalance", 0,
+                  "--every", 3, nproc=3, distribute=True):
+        assert r["num_balances"] >= 3
+        assert len(r["times"]) == len(ref["times"])
+        assert all(_close(a, b) for a, b in zip(r["times"], ref["times"]))
+        _same_result(r, ref)
+
+
+@pytest.mark.slow
+@_SKIP_MPI
+@pytest.mark.parametrize("nproc", [2, 3])
+def test_auto_on_a_moving_mesh(tmp_path, nproc):
+    # Without adaption on the way, and against the same number of processes: the elements this case adapts
+    # to depend (slightly) on the partition, load balancing or not (initially 2590 dofs in serial and on
+    # three processes, 2558 on two).
+    args = ["--case", "moving", "--adapt", 0]
+    ref = _run(tmp_path / "ref", *args, nproc=nproc, distribute=True)[0]
+    for r in _run(tmp_path / "lb", *args, "--mode", "auto", "--max_imbalance", 0, nproc=nproc, distribute=True):
+        assert r["num_balances"] == 3
+        _same_result(r, ref)
+        # initialise() strips the macro elements of a moving mesh; the rebuilt one has to lose them too.
+        assert ref["macro_elements"] == r["macro_elements"] == 0
+
+
+@pytest.mark.slow
+@_SKIP_MPI
+def test_continue_a_balanced_run(tmp_path):
+    args = ["--case", "auto", "--mode", "auto", "--max_imbalance", 0, "--outstep", 0.1]
+    ref = _run(tmp_path / "ref", *args, nproc=2, distribute=True)
+    aborted = _run(tmp_path / "run", *args, "--abort_at", 0.49, nproc=2, distribute=True)
+    assert aborted[0]["times"][-1] < 0.7 and aborted[0]["num_balances"] >= 1
+    for r, q in zip(_run(tmp_path / "run", *args, "--runmode", "continue", nproc=2, distribute=True), ref):
+        assert r["times"][0] > 0.45  # really resumed
+        _same_result(r, q, rel=1e-9)
+
+
+@pytest.mark.slow
+@_SKIP_MPI
+@pytest.mark.parametrize("nproc", [2, 3])
+def test_tracers_survive(tmp_path, nproc):
+    """Each process would look for its particles in the elements it holds afterwards, and lose the others."""
+    for r in _run(tmp_path, "--case", "tracers", "--mode", "hand", nproc=nproc, distribute=True):
+        assert r["distributed"] and r["num_balances"] == 4
+        assert r["nglobal"] == r["nstart"] == 5 and r["same_ids"]
+        assert r["err"] < 1e-11
+
+
+@pytest.mark.slow
+@_SKIP_MPI
+def test_periodic_is_refused(tmp_path):
+    for r in _run(tmp_path, "--case", "periodic", nproc=2, distribute=True):
+        assert "periodic" in r["refused"]

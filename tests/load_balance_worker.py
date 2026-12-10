@@ -72,7 +72,34 @@ class Decay(ODEEquations):
         self.add_residual((partial_t(y) + y) * yt)
 
 
-class PeakProblem(Problem):
+class CountingProblem(Problem):
+    """Counts its load balances, and can drive itself through them in several ways."""
+    num_balances = 0
+    abort_at = None
+
+    def load_balance(self):
+        if self.is_distributed():
+            self.num_balances += 1
+        super().load_balance()
+
+    def actions_after_transient_solve(self):
+        super().actions_after_transient_solve()
+        if self.abort_at is not None and self.get_current_time(as_float=True) >= self.abort_at:
+            self.abort_current_run()
+
+    def run_balanced(self, args, endtime, **kwargs):
+        policy = False
+        if args.mode == "auto":
+            limit = None if args.max_imbalance <= 0 else args.max_imbalance
+            policy = LoadBalancing(every=args.every, max_imbalance=limit)
+        elif args.mode == "default":
+            policy = True
+        start = float(self.get_current_time(as_float=True))
+        for i in range(args.chunks):
+            self.run(start + (endtime - start) * (i + 1) / args.chunks, load_balance=policy, **kwargs)
+
+
+class PeakProblem(CountingProblem):
     """A peak in one corner of a coarse square: the refinement concentrates there, so the initial METIS
     partition of the 16 coarse elements ends up badly balanced."""
     def __init__(self, flux, ode):
@@ -90,6 +117,24 @@ class PeakProblem(Problem):
         self += eqs @ "domain"
         if self.ode:
             self += (Decay() + InitialCondition(y=1)) @ "globals"
+
+
+class MovingProblem(CountingProblem):
+    """An expanding half disk: a curved boundary (macro elements, which initialise() strips from a moving
+    mesh and load_balance() rebuilds), position history, and adaption on top."""
+    def define_problem(self):
+        from pyoomph.equations.ALE import PseudoElasticMesh
+        from pyoomph.meshes.simplemeshes import CircularMesh
+        self.add_mesh(CircularMesh(radius=1, segments=["NE", "NW"]))
+        x, y, X, Y = var("coordinate_x"), var("coordinate_y"), var("lagrangian_x"), var("lagrangian_y")
+        eqs = Diffusion() + PseudoElasticMesh() + SpatialErrorEstimator(u=1) + RefineToLevel(2)
+        # The peak sits on the arc, so it is the curved boundary that gets refined and unrefined.
+        eqs += InitialCondition(u=exp(-40 * ((x - 0.7) ** 2 + (y - 0.7) ** 2)))
+        eqs += IntegralObservables(intu=var("u"), intu2=var("u") ** 2, area=1)
+        eqs += DirichletBC(mesh_y=0) @ "center_to_east" + DirichletBC(mesh_y=0) @ "center_to_west"
+        s = 1 + 0.4 * var("time")
+        eqs += DirichletBC(mesh_x=s * X, mesh_y=s * Y) @ "circumference"
+        self += eqs @ "domain"
 
 
 def _owned_elements(mesh):
@@ -126,6 +171,82 @@ def run_peak(args):
     return out
 
 
+def run_auto(args):
+    p = MovingProblem() if args.case == "moving" else PeakProblem(args.flux, args.ode)
+    times = []
+    if args.abort_at > 0:
+        p.abort_at = args.abort_at
+    with p:
+        p.set_output_directory(os.path.join(args.outdir, "out"))
+        p.quiet()
+        p.max_refinement_level = 3
+        p.max_permitted_error, p.min_permitted_error = 1e-4, 1e-5
+        p.initial_adaption_steps = 2
+        original = p.actions_after_transient_solve
+        def record():
+            times.append(float(p.get_current_time(as_float=True)))
+            original()
+        p.actions_after_transient_solve = record
+        kw = dict(spatial_adapt=args.adapt, outstep=args.outstep if args.outstep > 0 else False)
+        if args.temporal_error > 0:
+            kw.update(startstep=0.01, temporal_error=args.temporal_error, maxstep=0.1)
+        else:
+            kw.update(timestep=0.05)
+        p.initialise()
+        imbalance_init = p.get_load_imbalance()
+        p.run_balanced(args, 1.0, **kw)
+        m = p.get_mesh("domain")
+        res = {"ndof": int(p.ndof()), "distributed": bool(p.is_distributed()), "times": times,
+               "num_balances": p.num_balances, "imbalance": p.get_load_imbalance(),
+               "imbalance_init": imbalance_init,
+               "macro_elements": sum(1 for e in m.elements() if e.get_macro_element() is not None),
+               "y": float(p.get_ode("globals").get_value("y", as_float=True)) if args.case == "peak" and args.ode else None}
+        for k, v in m.evaluate_all_observables().items():
+            res["obs_" + k] = float(v)
+    return res
+
+
+def run_tracers(args):
+    """Poiseuille flow with a load balance every few steps: the exact positions are known to round-off."""
+    import numpy
+    import mpi_tracer_worker as T
+    p = T.TracerProblem()
+    p.set_output_directory(os.path.join(args.outdir, "out"))
+    p.quiet()
+    p.initialise()
+    tr = p.get_mesh("domain").get_tracers()
+    start, ids, moved = tr.gather_positions().copy(), sorted(tr.gather_ids()), 0
+    for step in range(40):
+        p.solve(timestep=0.05)
+        if args.mode == "hand" and step % 10 == 5:
+            # None: unconditionally, since a uniform mesh is balanced already
+            moved += int(p.load_balance_if_necessary(None))
+    tr = p.get_mesh("domain").get_tracers()
+    end = tr.gather_positions()
+    expect_x = start[:, 0] + (1.0 - start[:, 1] ** 2) * 2.0
+    return {"distributed": bool(p.is_distributed()), "num_balances": moved, "nglobal": int(tr.nglobal()),
+            "same_ids": sorted(tr.gather_ids()) == ids, "nstart": len(ids),
+            "err": float(numpy.max(numpy.abs(end[:, 0] - expect_x))) if len(end) == len(start) else None}
+
+
+class PeriodicProblem(Problem):
+    def define_problem(self):
+        self.add_mesh(RectangularQuadMesh(N=8))
+        self += (Diffusion() + InitialCondition(u=1) + PeriodicBC("right", offset=[1, 0]) @ "left") @ "domain"
+
+
+def run_periodic(args):
+    p = PeriodicProblem()
+    p.set_output_directory(os.path.join(args.outdir, "out"))
+    p.quiet()
+    p.initialise()
+    try:
+        p.run(1, timestep=0.5, outstep=False, load_balance=True)
+    except RuntimeError as e:
+        return {"refused": str(e)}
+    return {"refused": ""}
+
+
 def run_two_domain(args):
     import two_domain_cases as T
     prob = T.TwoDomainProblem(kind=args.kind, eq=args.eq, levels=(1, 2, "level"), N=4)
@@ -159,15 +280,27 @@ def run_two_domain(args):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--outdir", required=True)
-    ap.add_argument("--case", choices=["peak", "two_domain"], required=True)
-    ap.add_argument("--mode", choices=["none", "hand", "flag"], default="none")
+    ap.add_argument("--case", choices=["peak", "two_domain", "moving", "auto", "tracers", "periodic"], required=True)
+    ap.add_argument("--mode", choices=["none", "hand", "flag", "auto", "default"], default="none")
     ap.add_argument("--flux", type=int, default=1)
     ap.add_argument("--ode", type=int, default=1)
     ap.add_argument("--kind", default="quad")
     ap.add_argument("--eq", default="connect1")
+    ap.add_argument("--adapt", type=int, default=1)
+    ap.add_argument("--every", type=int, default=5)
+    ap.add_argument("--max_imbalance", type=float, default=1.25)  # <=0: None
+    ap.add_argument("--chunks", type=int, default=1)
+    ap.add_argument("--temporal_error", type=float, default=0)
+    ap.add_argument("--outstep", type=float, default=0)
+    ap.add_argument("--abort_at", type=float, default=0)
     args, _ = ap.parse_known_args()
     try:
-        res = run_peak(args) if args.case == "peak" else run_two_domain(args)
+        if args.case == "auto":
+            args.case = "peak"
+            res = run_auto(args)
+        else:
+            res = {"peak": run_peak, "two_domain": run_two_domain, "moving": run_auto,
+                   "tracers": run_tracers, "periodic": run_periodic}[args.case](args)
     except Exception as e:
         res = {"error": repr(e), "traceback": traceback.format_exc()}
     res["rank"], res["nproc"] = get_mpi_rank(), get_mpi_nproc()

@@ -72,6 +72,7 @@ import io
 import contextlib
 from typing import IO
 
+from .load_balancing import LoadBalancing
 from .adaptive_recovery import AdaptiveResolveRecovery, SpatialAdaptResolveError
 from ..typings import *
 
@@ -1023,6 +1024,12 @@ class Problem(_pyoomph.Problem):
         self.remove_macro_elements_after_initial_adaption:bool | Literal["auto"]="auto" # "auto" means: Only if the coordinates are free
         #: In distributed runs, we call load balance after each non-uniform adaptions
         self.call_load_balance_in_initial_adaption=False
+        # run(load_balance=...): accepted time steps since the last check, and the imbalance the last
+        # balance could not get below the requested limit (None: it could)
+        self._steps_since_load_balance_check=0
+        self._unreachable_load_imbalance:float | None=None
+        # Set by remove_macro_elements(): a mesh rebuilt by load_balance() has them back
+        self._removed_macro_elements:bool | Literal["auto"]=False
 
         #: Minimum error of all meshes for spatial adaptivity. If the error is below this threshold, we may unrefine locally.
         self.min_permitted_error:float=0.0001	#Some defaults for the meshes
@@ -5657,6 +5664,7 @@ class Problem(_pyoomph.Problem):
             # replaces it) and its uniform level (initialise() refines before distributing, coupled domains
             # only to their common level), so both are recorded at the moment it is true.
             self._mesh_state_at_distribution={}
+            self._unreachable_load_imbalance=None
             for _name,_m in self._meshdict.items():
                 if isinstance(_m,MeshFromTemplateBase):
                     # Uniform here (oomph refuses to distribute anything else), so any element's level is it.
@@ -5741,6 +5749,7 @@ class Problem(_pyoomph.Problem):
 
 
     def remove_macro_elements(self,mode:bool | Literal["auto"]="auto"):        
+        self._removed_macro_elements=mode
         for _,m in self._meshdict.items():
             if isinstance(m,ODEStorageMesh):
                 continue
@@ -10010,7 +10019,7 @@ class Problem(_pyoomph.Problem):
 
 
     def run(self, endtime:ExpressionOrNum, timestep:ExpressionNumOrNone=None,*, outstep:ExpressionNumOrNone | bool=None, numouts:int | None=None, out_initially:bool | None=None,
-            temporal_error:None | float=None, outstep_relative_to_zero:bool=True,spatial_adapt:int=0,startstep:ExpressionNumOrNone=None,maxstep:ExpressionNumOrNone=None,newton_solver_tolerance:None | float=None,do_not_set_IC:bool | Literal["auto"]="auto",globally_convergent_newton:bool=False,max_newton_iterations:None | int=None,starttime:ExpressionNumOrNone=None,suppress_resolve_after_adapt=False,max_newton_to_increase_time_step:int | None=None)->ExpressionOrNum:
+            temporal_error:None | float=None, outstep_relative_to_zero:bool=True,spatial_adapt:int=0,startstep:ExpressionNumOrNone=None,maxstep:ExpressionNumOrNone=None,newton_solver_tolerance:None | float=None,do_not_set_IC:bool | Literal["auto"]="auto",globally_convergent_newton:bool=False,max_newton_iterations:None | int=None,starttime:ExpressionNumOrNone=None,suppress_resolve_after_adapt=False,max_newton_to_increase_time_step:int | None=None,load_balance:"bool | LoadBalancing"=False)->ExpressionOrNum:
         """
         Run the problem for a specified duration, potential with output calls and temporal and/or spatial adaptivity.
         All time quantities must be given in dimensional units, e.g. ``second``, if you use e.g. :py:meth:`~Problem.set_scaling` with e.g. ``temporal=1*second`` for a dimensional problem.
@@ -10033,6 +10042,7 @@ class Problem(_pyoomph.Problem):
             starttime: The start time of the simulation. If specified, it will override the current time.
             suppress_resolve_after_adapt: Whether to suppress the resolve after adaptation. If set to `True`, the resolve after adaptation will be suppressed.
             max_newton_to_increase_time_step: The maximum number of Newton iterations to increase the time step size. If specified, the adaptive time step will only be increased if the number of Newton iterations is less than this value.
+            load_balance: Whether to repartition a distributed problem during the run when the elements have become unevenly spread over the processes. ``True`` uses the defaults of :py:class:`~pyoomph.generic.load_balancing.LoadBalancing`; pass such an object to set how often to check and which imbalance is acceptable. Does nothing unless the problem is distributed.
 
         Returns:
             The final time of the simulation after the run call.
@@ -10045,6 +10055,7 @@ class Problem(_pyoomph.Problem):
         """
         if endtime is None:
             raise ValueError("Must specify an endtime")
+        balancing=LoadBalancing.from_argument(load_balance)
         
         if self._bifurcation_tracking_parameter_name is not None:
             raise RuntimeError("Cannot use run with bifurcation tracking enabled. Use solve instead to find the bifurcation or call deactivate_bifurcation_tracking() before")
@@ -10269,11 +10280,20 @@ class Problem(_pyoomph.Problem):
             self._suggested_next_dt=float(ndt/TS)
             return ndt
 
+        if balancing is not None and self.is_distributed():
+            self._require_load_balanceable() # now rather than in the middle of the run
+
         first_step=True
         while self.get_current_time(as_float=True, dimensional=False) < float(endtime / TS):
             if self._abort_current_run:
                 self._abort_current_run=False
                 return currentdt
+            # Between two steps, never inside one: a rejected step restores the dofs by flat index (see
+            # _perform_pending_remesh). Before the step rather than after the last one, so that the
+            # output and the state file are written and the end of the run does not balance for nothing.
+            if balancing is not None and self._steps_since_load_balance_check>=balancing.every:
+                self._steps_since_load_balance_check=0
+                self.load_balance_if_necessary(balancing.max_imbalance)
             tnd = self.get_current_time(as_float=True, dimensional=False)
             if ndouttimes is not None:
                 # Check if the current timestep would exceed the next output
@@ -10289,6 +10309,7 @@ class Problem(_pyoomph.Problem):
                     currentdt = (nextndout - tnd) * TS
 
             nextdt = self.solve(timestep=currentdt, temporal_error=temporal_error,spatial_adapt=spatial_adapt,newton_solver_tolerance=newton_solver_tolerance,do_not_set_IC=do_not_set_IC,globally_convergent_newton=globally_convergent_newton,max_newton_iterations=max_newton_iterations,suppress_resolve_after_adapt=suppress_resolve_after_adapt)
+            self._steps_since_load_balance_check+=1
             if first_step and float(nextdt/currentdt)>=1.0-1e-14:
                 if single_step_desired:
                     test=self.get_current_time(as_float=True, dimensional=False) - float(endtime / TS)
@@ -12205,22 +12226,93 @@ Patrick E. Farrell, Ásgeir Birkisson & Simon W. Funke, https://arxiv.org/pdf/14
             self.actions_after_adapt()
         self.invalidate_cached_mesh_data()
 
+    def _require_load_balanceable(self)->None:
+        """Stop with a clear message if the problem holds something load balancing cannot move.
+
+        Collective: the periodic nodes may all sit on one partition.
+        """
+        self._require_no_deflation("Load balancing")
+        if get_mpi_any(any(m.has_periodic_nodes() for m in self._meshdict.values() if not isinstance(m,ODEStorageMesh))):
+            raise RuntimeError("Load balancing is not supported for distributed meshes with periodic "
+                               "boundaries: the periodic connections are not restored when the mesh is rebuilt.")
+
     def load_balance(self):
+        """Repartition a distributed problem, so that every process holds about the same number of elements.
+
+        Does not change the solution, and does nothing unless the problem is distributed. Collective, and
+        to be called between solves only. See ``run(load_balance=...)`` for doing it automatically.
+        """
         if not self.is_distributed():
             return
-        
+        self._require_load_balanceable()
+        # Eigenvectors are dof vectors of the numbering that is about to change
+        self.invalidate_eigendata()
+        # METIS would weight the elements by their measured assembly times: never the same twice, and
+        # not what get_load_imbalance() measures. Without any times it counts elements.
+        self._clear_elemental_assembly_time()
+        # A process would look for its tracers in the elements it holds afterwards and lose those that
+        # moved to another one. So do what a state file does: gather them all, and let each process pick
+        # its own from them at the end. (Only the fading trails of removed particles are not carried.)
+        tracers:list[tuple[_pyoomph.TracerCollection,Any,Any]]=[]
+        for m in [bm for bm in self._meshdict.values() if not isinstance(bm,ODEStorageMesh)]+sorted(self._interfacemeshes,key=lambda im:im.get_full_name()):
+            for name in sorted(m._tracers):
+                coll=m._tracers[name]
+                tracers.append((coll,*coll._save_state(True)))
+                coll.clear()
         super().load_balance()
 
         self.rebuild_global_mesh_from_list(rebuild=True)
         # Repartitioning moves facets between ranks, so which of them is a halo has changed. This path
         # does not go through actions_after_adapt(), so the skeletons' halo scheme is rebuilt here.
         self.setup_interior_facet_halo_scheme()
+        if self._removed_macro_elements:
+            # The meshes were rebuilt from their templates, macro elements included. On a moving mesh the
+            # next adaption would put its new boundary nodes back onto the undeformed geometry.
+            self.remove_macro_elements(self._removed_macro_elements)
         self.actions_after_remeshing()
         self.reapply_boundary_conditions()
-        
-        
-        
-                
+        for coll,positions,tags in tracers:
+            coll._load_state(positions,tags,True) #type:ignore
+
+    def get_load_imbalance(self)->float:
+        """The number of elements on the busiest process over the mean per process: 1 is perfectly balanced,
+        1.25 means that the busiest process has 25% more than the average.
+
+        Counts the bulk elements each process owns. Collective; always 1 unless the problem is distributed.
+        """
+        if not self.is_distributed() or get_mpi_nproc()<=1:
+            return 1.0
+        owned=sum(1 for m in self._meshdict.values() if not isinstance(m,ODEStorageMesh)
+                    for e in m.elements() if not e.is_halo())
+        total=get_mpi_sum(owned)
+        return float(get_mpi_max(owned)*get_mpi_nproc()/total) if total>0 else 1.0
+
+    def load_balance_if_necessary(self,max_imbalance:float | None=1.25)->bool:
+        """Call :py:meth:`load_balance` if :py:meth:`get_load_imbalance` exceeds ``max_imbalance``
+        (``None``: always). Collective, between solves only.
+
+        Only whole elements of the base mesh can be moved, so a coarse one may not allow for
+        ``max_imbalance``. It is then not tried again until the imbalance has grown by another 10%.
+
+        Returns:
+            bool: True if the problem was balanced.
+        """
+        if not self.is_distributed() or get_mpi_nproc()<=1:
+            return False
+        before=self.get_load_imbalance()
+        if max_imbalance is not None:
+            if before<=max_imbalance:
+                self._unreachable_load_imbalance=None
+                return False
+            if self._unreachable_load_imbalance is not None and before<=1.1*self._unreachable_load_imbalance:
+                return False
+        self.load_balance()
+        after=self.get_load_imbalance()
+        self._unreachable_load_imbalance=after if max_imbalance is not None and after>max_imbalance else None
+        if not self.is_quiet() and get_mpi_rank()==0:
+            print("LOAD BALANCING: imbalance %.3g -> %.3g"%(before,after))
+        return True
+
 
 ############## DOF SELECTOR ###################
 class _DofSelector:

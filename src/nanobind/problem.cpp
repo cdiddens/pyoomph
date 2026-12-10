@@ -1783,6 +1783,14 @@ void PyReg_Problem(nb::module_ &m)
 #endif
 			},
 			"Re-balance the distribution of the problem's meshes across the available MPI processes. No-op if pyoomph was built without MPI support.")
+		.def(
+			"_clear_elemental_assembly_time", [](pyoomph::Problem *self)
+			{
+#ifdef OOMPH_HAS_MPI
+				self->clear_elemental_assembly_time();
+#endif
+			},
+			"Forget the measured assembly time of each element, so that load_balance() distributes by the number of elements. No-op if pyoomph was built without MPI support.")
 		.def("_build_mesh", &pyoomph::Problem::_build_mesh,
 			 "Hook, overridable in Python, used to (re-)build the problem's mesh when required for load balancing in a distributed (MPI) problem.")
 		.def("is_distributed", &pyoomph::Problem::distributed, "Return whether the problem's meshes are currently distributed across multiple MPI processes.")

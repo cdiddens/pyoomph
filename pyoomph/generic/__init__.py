@@ -27,6 +27,7 @@
  
 from .problem import Problem,GenericProblemHooks
 # Layouts for the global dof numbering (problem.dof_ordering); see pyoomph/generic/dof_ordering.py
+from .load_balancing import LoadBalancing
 from .dof_ordering import NodalBlockOrdering,ElementBlockOrdering
 # Only the base classes live in codegen now - the equation classes a user actually instantiates
 # (WeakContribution, ScalarField, GlobalLagrangeMultiplier, ...) moved to pyoomph.equations.generic,
@@ -35,7 +36,7 @@ from .dof_ordering import NodalBlockOrdering,ElementBlockOrdering
 # pulling pyoomph.equations in at that point would make the import order circular.
 from .codegen import Equations,ODEEquations,ScalingException,InterfaceEquations
 
-__all__ = ["Problem", "GenericProblemHooks","Equations",
+__all__ = ["Problem", "GenericProblemHooks","LoadBalancing","Equations",
            "ScalingException",
            "ODEEquations","InterfaceEquations",
            "NodalBlockOrdering","ElementBlockOrdering"]
