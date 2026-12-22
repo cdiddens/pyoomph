@@ -423,7 +423,7 @@ class StokesEquations(Equations):
         X = self.get_scaling("spatial")
         P = self.get_scaling(self.pressure_name)
         self.set_test_scaling({self.velocity_name:X / P})
-        self.set_test_scaling(pressure=X / U*self.pressure_test_scaling_factor)
+        self.set_test_scaling({self.pressure_name: X / U*self.pressure_test_scaling_factor})
         self._add_named_numerical_factor(p_in_momentum_eq=scale_factor(self.pressure_name)*test_scale_factor(self.velocity_name)/scale_factor("spatial")*self.pressure_test_scaling_factor)
         self._add_named_numerical_factor(div_u__in_conti_eq=scale_factor(self.velocity_name) * test_scale_factor(self.pressure_name) / scale_factor("spatial"))
 
