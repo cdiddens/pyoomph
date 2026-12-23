@@ -6,6 +6,14 @@ When you have python 3.10 to 3.14 (CPython, 64-bit) installed,
 
 should install the basic framework. For the maximum performance and system-specific information, please refer to the sections below. 
 
+Alternatively, you can use [uv](https://docs.astral.sh/uv/) instead of `pip`. It installs pyoomph into a virtual environment and downloads a suitable Python version if required:
+
+> uv venv --python 3.12
+>
+> uv pip install pyoomph
+
+Activate the environment by `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`) before you run pyoomph. In such an environment, use `uv pip` wherever `python -m pip` is mentioned below. For compilation from source, please stick to `pip`.
+
 If you cannot manage to install it, refer to our [tutorial](https://pyoomph.readthedocs.io/). If this cannot help, you can ask for help at c.diddens@utwente.nl
 
 ## On Windows

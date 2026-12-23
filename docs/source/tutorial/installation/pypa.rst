@@ -9,6 +9,17 @@ The easiest method to get pyoomph installed on your system is using ``pip``, i.e
 
 This will install pyoomph on your system. However, please also read the system-specific steps below.
 
+.. note::
+
+   Alternatively, you can use `uv <https://docs.astral.sh/uv/>`__ instead of ``pip``. It installs pyoomph into a virtual environment and downloads a suitable Python version if required:
+
+   .. code:: bash
+
+      uv venv --python 3.12
+      uv pip install pyoomph
+
+   Activate the environment by ``source .venv/bin/activate`` (Windows: ``.venv\Scripts\activate``) before you run pyoomph. In such an environment, use ``uv pip`` wherever ``python -m pip`` is mentioned below. For compilation from source, please stick to ``pip``.
+
 If you get errors, let us know (c.diddens@utwente.nl), and we will see whether we can provide a suitable wheel for your system.
 
 .. warning::
