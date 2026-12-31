@@ -43,7 +43,7 @@
 
 import numpy
 import pytest
-import sympy
+sympy = pytest.importorskip("sympy")  # the independent reference; not a pyoomph dependency
 from scipy.integrate import solve_ivp
 
 from pyoomph import Problem, LineMesh, RectangularQuadMesh, CuboidBrickMesh, DirichletBC
