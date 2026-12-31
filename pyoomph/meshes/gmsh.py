@@ -399,6 +399,8 @@ def generate_mesh_to_file(geom:pygmsh.geo.Geometry | pygmsh.occ.Geometry, outdir
 
     mpi_barrier()
     mshfile=os.path.join(outdir, trunk + ".msh")
+    # meshio reads MSH up to 4.1, while gmsh 5 writes 4.2 by default
+    gmsh.option.setNumber("Mesh.MshFileVersion", 4.1) #type:ignore
     run_on_rank_zero(lambda: gmsh.write(mshfile), "writing "+mshfile) #type:ignore
     gmsh.clear()
 
