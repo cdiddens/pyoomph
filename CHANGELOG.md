@@ -1,5 +1,106 @@
 # Changelog
 
+## [0.2.3] - 2027-01-XX
+
+115 commits since 0.2.2. Three themes: every Python bifurcation tracker and the Lyapunov tools now
+run under MPI, including `--distribute`; the tutorial scripts are checked against committed
+reference data instead of only for their exit code; and a set of Jacobian defects that only show on
+moving meshes, unequal quadrature weights or in the Hopf normal form. Plus automatic load balancing,
+hyperelastic solids and dimensional global parameters.
+
+### Added
+
+- **The Python bifurcation trackers under MPI**, serially, under a replicated `mpirun` and under
+  `--distribute`: `FoldTracker`, `PitchForkTracker`, `HopfTracker` (except its left-eigenvector
+  branch), `RealEigenbranchTracker`, `ComplexEigenbranchTracker`, `NormalModeBifurcationTracker` and
+  `CriticalWavenumberTracker`, both branches each. With this every tracker family in
+  `bifurcation_tools.py` is MPI-capable. Built on a new row-distributed linear-algebra layer
+  (`pyoomph/generic/distributed_la.py`) that assembles and solves the bordered systems.
+- **Lyapunov exponents and the Hopf adjoint under MPI**, in both regimes.
+- **Automatic load balancing**, `run(load_balance=True)` or `LoadBalancing(every, max_imbalance)`:
+  repartitions a distributed problem between time steps when the busiest process holds too many
+  elements. Adds `get_load_imbalance()` and `load_balance_if_necessary()`.
+- **A global parameter can carry a unit**, `define_global_parameter(volume=0*liter,
+  unit=1*pico*liter)`, which also fixes its scale; values are set and read dimensionally.
+- **Hyperelastic solids**: `HyperelasticSolidConstitutiveLaw` from a strain energy `W(I1,I2,J)`,
+  with compressible and incompressible neo-Hookean, Mooney-Rivlin, Yeoh and Gent laws;
+  `StVenantKirchhoffSolidConstitutiveLaw`; and `KelvinVoigtSolidConstitutiveLaw` for viscous damping
+  on top of any law.
+- **`dR/dp` sees a global parameter inside a `DirichletBC`**; it was an exact zero, with no warning.
+  With `apply_Dirichlet_BCs_by_dof_removing=False` the Dirichlet columns can be kept.
+- **`problem.petsc_block_size`** (`"auto"` by default) declares the block size on the PETSc Jacobian
+  and on merged field splits.
+- **`atan2` accepts two dimensional arguments** of a common unit.
+- **Interpolated tracer history steps.**
+- New tutorial examples: an oscillating bubble with soluble surfactant (validated against
+  Rayleigh-Plesset, with the dilatational modulus from a frequency sweep), and a stick-slip contact
+  line in a wedge.
+
+### Changed / Improved
+
+- **Viscoelastic log-conformation uses an eigen-free formulation by default**
+  (`log_conf_method="smooth"`): no eigenvectors, no threshold, and an exact Jacobian and Hessian at
+  isotropic conformation. `"eigendecomposition"` keeps the old path.
+- **The `mumps` backend uses `ICNTL(6)=5` by default and centralised matrix input under MPI**, which
+  removes almost all delayed pivots on saddle-point systems (about five times faster on a pinned
+  contact line); `icntl_override` still wins. `petsc_mumps` gathers onto rank 0 when distributed
+  MUMPS delays most pivots, and keeps growing `ICNTL(14)` on workspace errors instead of giving up
+  after one retry.
+- **Faster shape setup per integration point**: cached reference shapes, cached nodal positions and
+  pooled scratch matrices. This was 85-89% of a Poisson residual's assembly time.
+- **Reproducible code generation**: symbols created during code generation no longer depend on what
+  the process generated before. Generated code changes once, so existing JIT caches are rebuilt.
+- The normal form's bordered solve goes through the configured linear solver instead of SuperLU.
+- `find_bifurcation_via_eigenvalues` converges, and starts from either side.
+- A bifurcation tracker, and the arclength continuation state, survive a mesh adaptation.
+- Coincident interfaces are matched only topologically, never by position, on every 3d shape.
+- **gmsh 5 is supported**: meshes are written as MSH 4.1, which meshio can read; gmsh 5 writes
+  4.2 by default.
+- The README no longer calls pyoomph early-stage, and describes its actual parallel limitation.
+
+### Fixed
+
+- **Position derivatives of the element size used the wrong quadrature weight**, so every
+  element-size symbol had a wrong position Jacobian on Q2, simplices and bricks; most visible as
+  Newton stalling with SUPG on fast moving meshes.
+- **The Hopf normal form** had three wrong terms and a stale conjugate, and the adjoint route of the
+  Lyapunov coefficient leaked the tracked parameter.
+- **Every right-hand side of a PETSc multi-solve was an alias of one vector.**
+- **A Python-built matrix inherited the Jacobian's symmetry proof** and was factorised as symmetric.
+- **Discontinuous (DG, DL, D0) data came out of refinement as zero** on tets, wedges, pyramids and
+  mixed-forest bricks; DL Dirichlet conditions were fitted wrongly on triangles and tets.
+- `Problem.load_balance()` on distributed problems died outright; it now also carries tracers along.
+- The Lagrangian reference was frozen one step too late, so a strong Dirichlet condition on a
+  position field left the interior undeformed.
+- Steady time steppers leaked out of five call sites when an exception was raised in between.
+- `StickSlipContactLine`: the unpinned indicator grew without bound when a pin and an unpin condition
+  held in the same step.
+- `StokesEquations` with a custom `pressure_name` failed the dimension check.
+- Tracers: lost on `load_state` with remeshing, and relocated by a remesh before they were advected.
+- `refine_eigenfunction(use_startvector=True)` raised on a real PETSc build.
+- Phase-field helpers did not find a `LowOrderNSCH`.
+- `GmshTemplate.revolve/extrude` without `layers=` raised a `TypeError` (pyoomph/pyoomph#61).
+- The scipy `umfpack` backend changed scipy's process-wide `use_umfpack` default.
+- Under `--distribute`: outputs, adaptation counts and refinement signatures that deadlocked or
+  disagreed across ranks.
+- A Pardiso solve whose repaired answer carries no information is refused rather than returned.
+
+### Packaging & CI
+
+- **The tutorial harness validates every script against committed reference data**, serially and
+  under `mpirun -n 4`, across all four wheel platforms.
+- CLN 1.3.8 (current upstream) in the prebuilt static libraries.
+- macOS arm64 CI moved from `macos-14` to `macos-15`; the unused macOS x86_64 PETSc prebuild is gone.
+- The wheel threading check gates on `has_threaded_assembly`, which made the multi-version wheel test
+  fail on macOS after every release since 0.2.0.
+- The two preCICE tutorials run without libprecice in their monolithic branch.
+- Author e-mail addresses dropped from the file headers.
+- The wheels compile without MPI again (`Node.is_halo()` called an MPI-only oomph-lib method).
+- `sympy` is installed for the wheel tests, and the hyperelastic test is skipped without it.
+- The Linux wheel tests stay on `gmsh<5`: gmsh 5.0.0's Linux wheel is tagged manylinux_2_24 but
+  needs `GLIBCXX_3.4.26`, which the manylinux_2_28 test image lacks. Users are not restricted.
+- Tests no longer pin gmsh's element counts or the wording of its optimizer messages.
+
 ## [0.2.2] - 2026-10-04
 
 79 commits since 0.2.1. Three themes: symbolic code generation that no longer treats an expression
