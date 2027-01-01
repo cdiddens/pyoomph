@@ -12,6 +12,7 @@ chapter sources. Everything happens in the harness after the script has finished
 ```
 specs.py                               what is checked per script, and why
 data/<Folder>/<stem>/reference.json    the numbers
+data/<Folder>/<stem>/reference.gmsh5.json  the numbers under gmsh >= 5, only for specs.GMSH_VERSION_DEPENDENT
 __init__.py                            the check types and the comparison
 ```
 

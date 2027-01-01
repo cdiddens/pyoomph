@@ -1,0 +1,30 @@
+{
+ "_about": "Reference numbers for Spatial_PDEs/mesh_gmsh_fish_with_holes.py, regenerated with citools/test_all_tutorial_scripts.py --update-validation. What is checked, and why each tolerance is what it is, lives in citools/tutorial_validation/specs.py.",
+ "fingerprint::0": {
+  "kind": "fingerprint",
+  "record": {
+   "distributed": false,
+   "dofs": {
+    "fish/eye/u": {
+     "l2": 0.5098713081674436,
+     "max": -0.0490594718467688,
+     "mean": -0.06259025873524957,
+     "min": -0.06745775153520357,
+     "n": 66
+    },
+    "fish/u": {
+     "l2": 1.41766051113701,
+     "max": 0.03681231713137127,
+     "mean": 0.0008831343671405984,
+     "min": -0.06360729520016158,
+     "n": 3100
+    }
+   },
+   "eigenvalues": [],
+   "mpi_size": 1,
+   "ndof": 3166,
+   "params": {},
+   "time": 1.0
+  }
+ }
+}

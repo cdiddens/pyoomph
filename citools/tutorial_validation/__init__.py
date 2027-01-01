@@ -1227,10 +1227,38 @@ def data_root() -> Path:
     return Path(__file__).resolve().parent / "data"
 
 
+def gmsh_major() -> "int | None":
+    """Major version of the gmsh this interpreter would import, or None without gmsh.
+
+    Read from the package metadata rather than by importing gmsh: this module stays free of the
+    heavy imports (see _load_text), and the tutorial scripts run under the same interpreter, so it
+    is the gmsh that meshed them.
+    """
+    from importlib import metadata
+    try:
+        return int(metadata.version("gmsh").split(".")[0])
+    except Exception:
+        return None
+
+
+def reference_variant(key: str) -> str:
+    """"" for the plain reference.json, "gmsh5" etc. for a gmsh-version-dependent script on gmsh >= 5.
+
+    See specs.GMSH_VERSION_DEPENDENT: only the scripts listed there have a variant at all.
+    """
+    from . import specs
+    if key not in getattr(specs, "GMSH_VERSION_DEPENDENT", ()):
+        return ""
+    major = gmsh_major()
+    return "gmsh%d" % major if major is not None and major >= 5 else ""
+
+
 def reference_path(key: str) -> Path:
     """Where one script's reference numbers live. *key* is "Folder/script.py"."""
     folder, script = key.split("/", 1)
-    return data_root() / folder / Path(script).stem / "reference.json"
+    variant = reference_variant(key)
+    name = "reference.%s.json" % variant if variant else "reference.json"
+    return data_root() / folder / Path(script).stem / name
 
 
 def load_reference(key: str) -> "dict | None":

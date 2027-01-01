@@ -1,0 +1,44 @@
+{
+ "_about": "Reference numbers for Moving_Mesh/remeshing.py, regenerated with citools/test_all_tutorial_scripts.py --update-validation. What is checked, and why each tolerance is what it is, lives in citools/tutorial_validation/specs.py.",
+ "fingerprint::0": {
+  "kind": "fingerprint",
+  "record": {
+   "distributed": false,
+   "dofs": {
+    "domain/mesh_x": {
+     "l2": 134.7449529241491,
+     "max": 5.973581135381568,
+     "mean": 3.35198400182707,
+     "min": 0.09171751388352109,
+     "n": 1303
+    },
+    "domain/mesh_y": {
+     "l2": 27.65882463447562,
+     "max": 0.9974232891702247,
+     "mean": 0.7317641999417498,
+     "min": 0.04405101879100633,
+     "n": 1303
+    },
+    "domain/right/mesh_y": {
+     "l2": 7.910472538023209,
+     "max": 0.9974232891702272,
+     "mean": 0.6572842014398506,
+     "min": 0.01831495835521132,
+     "n": 123
+    },
+    "domain/top/mesh_x": {
+     "l2": 47.63298161525761,
+     "max": 5.986464689530454,
+     "mean": 3.9874717706003744,
+     "min": 0.10585655926126611,
+     "n": 121
+    }
+   },
+   "eigenvalues": [],
+   "mpi_size": 1,
+   "ndof": 2850,
+   "params": {},
+   "time": 10.0
+  }
+ }
+}

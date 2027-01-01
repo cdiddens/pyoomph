@@ -2103,6 +2103,22 @@ VALIDATION: "dict[str,list]" = {
 }
 
 
+# Scripts whose reference numbers depend on the MAJOR version of gmsh that meshed them. gmsh 5
+# triangulates the same geometry differently from gmsh 4 (3465 instead of 3279 nodes in the gas of
+# the evaporating droplet, the contact-line velocity extremes 35% apart), and no tolerance spans two
+# different discretizations. For these, and only these, gmsh >= 5 is compared against
+# reference.gmsh<major>.json beside reference.json, which stays the gmsh 4 one. Every other script
+# keeps a single reference, so a new dependence on the gmsh version still shows up as a mismatch
+# instead of being absorbed here.
+GMSH_VERSION_DEPENDENT = {
+    "Moving_Mesh/remeshing.py",
+    "Spatial_PDEs/mesh_gmsh_fish_with_holes.py",
+    "Plotting_Interface/evaporating_water_droplet.py",
+    "Plotting_Interface/plotting_evaporating_droplet.py",
+    "Multiple_Domains/evaporating_water_droplet.py",
+}
+
+
 # Scripts that CANNOT be validated, with the reason, as opposed to scripts that merely have no entry
 # yet. The distinction matters in the report: "nobody has written a spec for this" is a gap to be
 # closed, while "there is no number in this script to compare" is a finished answer. Without this
