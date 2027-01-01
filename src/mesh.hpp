@@ -395,17 +395,20 @@ namespace pyoomph
 			Shared_node_pt.clear();
 #endif
 		}
-		std::vector<std::int64_t> get_element_structural_keys();      // (root index, packed tree path) per element
+		std::vector<std::int64_t> get_element_structural_keys(unsigned width = 0);
+		unsigned get_structural_path_depth(); // levels of the deepest element's path
+		static unsigned structural_key_width(unsigned depth); // key words a path of that depth needs
+		static void pack_structural_path(const std::vector<unsigned char> &digits, unsigned width, std::vector<std::int64_t> &out);
+		// get_element_structural_keys: (root index, path packed into `width` words) per element; 0 = as wide as needed here
 		// Order two elements the same way on every rank: by root index, then by the refinement path
 		// read root->leaf. <0 if a comes first, >0 if b does, 0 if it cannot be decided (the base
 		// indices have not been assigned yet, i.e. before the initial distribution). Callers then fall
 		// back to local element order, which is the same order while the mesh is still whole.
 		static int compare_structural_order(oomph::GeneralisedElement *a, oomph::GeneralisedElement *b);
-		// (root global_base_index, packed refinement path) of a single element, as
-		// get_element_structural_keys() reports them. False, leaving the outputs untouched, when the base
-		// indices have not been assigned. Packed rather than digit-wise because callers of this one need
-		// EQUALITY across ranks, not the preorder that compare_structural_order() has to reproduce.
-		static bool element_structural_key(oomph::GeneralisedElement *e, std::int64_t &root_index, std::int64_t &path);
+		// (root global_base_index, refinement path as son indices root -> leaf) of a single element, as
+		// get_element_structural_keys() reports them before packing. False, leaving the outputs
+		// untouched, when the base indices have not been assigned.
+		static bool element_structural_key(oomph::GeneralisedElement *e, std::int64_t &root_index, std::vector<unsigned char> &path);
 		// Refinement trees of all roots held here, ascending: preorder son counts (0 = leaf), concatenated
 		void get_all_refinement_signatures(std::vector<std::int64_t> &roots, std::vector<int> &lengths, std::vector<int> &data);
 		std::vector<int> get_element_node_indices(unsigned &stride); // nelement x stride, -1 padded
@@ -689,7 +692,8 @@ namespace pyoomph
 		// (Problem::setup_interior_facet_halo_scheme), which is what makes a state file written on one
 		// partition readable on another.
 		// -1,-1,-1 for an element whose bulk key is not available (before the base indices are assigned).
-		std::vector<std::int64_t> get_interface_element_structural_keys();
+		std::vector<std::int64_t> get_interface_element_structural_keys(unsigned width = 0);
+		unsigned get_structural_path_depth();
 		const std::vector<unsigned> &get_discontinuous_unrestored_elements() const { return discontinuous_unrestored_elements; }
 		// Unpin/null out dofs on this interface that must not be treated as independent (e.g. because they are
 		// algebraically slaved to the bulk mesh across the interface).

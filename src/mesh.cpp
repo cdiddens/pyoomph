@@ -157,15 +157,41 @@ namespace pyoomph
 
   static std::vector<int> refinement_path_of(oomph::GeneralisedElement *e); // defined below
 
-  // The packed path of e from its tree root, in the encoding get_element_structural_keys() documents:
-  // one step per level, BulkElementBase::TREE_PATH_BASE (4 bits) each, +1 so son 0 is not a no-op, with a
-  // leading 1 so that "root" and "first son of the root" differ. 1 means the element IS the root.
-  static std::int64_t packed_path_of(oomph::GeneralisedElement *e)
+  // The path of e from its tree root, one digit (son index) per level, root -> leaf. Empty for a root.
+  static std::vector<unsigned char> digit_path_of(oomph::GeneralisedElement *e)
   {
-    std::int64_t path = 1;
+    std::vector<unsigned char> digits;
     for (int step : refinement_path_of(e))
-      path = BulkElementBase::append_tree_path(path, step);
-    return path;
+      digits.push_back((unsigned char)step);
+    return digits;
+  }
+
+  unsigned Mesh::structural_key_width(unsigned depth)
+  {
+    const unsigned L = BulkElementBase::TREE_PATH_LEVELS_PER_WORD;
+    return depth == 0 ? 1 : (depth + L - 1) / L;
+  }
+
+  // Append the path as `width` words: each is 1 followed by up to TREE_PATH_LEVELS_PER_WORD digits,
+  // son s stored as s + 1 in base TREE_PATH_BASE (see elements.hpp). A word with no digits left is 1,
+  // so a key can be widened by appending 1s, and a path of at most 15 levels packs to exactly the
+  // single-word path of state file format 0.1.7.
+  void Mesh::pack_structural_path(const std::vector<unsigned char> &digits, unsigned width, std::vector<std::int64_t> &out)
+  {
+    const unsigned L = BulkElementBase::TREE_PATH_LEVELS_PER_WORD;
+    if (digits.size() > (size_t)L * width)
+      throw_runtime_error("Internal error: a refinement path of " + std::to_string(digits.size()) + " levels does not fit into " + std::to_string(width) + " key words");
+    for (unsigned w = 0; w < width; w++)
+    {
+      std::int64_t word = 1;
+      for (size_t i = (size_t)w * L; i < std::min(digits.size(), (size_t)(w + 1) * L); i++)
+      {
+        if (digits[i] + 1 > BulkElementBase::TREE_PATH_MAX_SONS)
+          throw_runtime_error("Too many sons to pack into a refinement path");
+        word = word * BulkElementBase::TREE_PATH_BASE + (digits[i] + 1);
+      }
+      out.push_back(word);
+    }
   }
 
   namespace
@@ -434,29 +460,48 @@ namespace pyoomph
       if (!be) continue;
       BulkElementBase *root = root_element_of(this->element_pt(i));
       be->global_root_index = (root ? root->global_base_index : -1);
-      be->global_root_path = packed_path_of(this->element_pt(i));
+      be->global_root_path = digit_path_of(this->element_pt(i));
+      be->global_root_path_stamped = true;
     }
   }
 
-  // (root index, packed tree path) for every element, in local element order. The path packs the
-  // index of each element within its father's sons, 4 bits per level (BulkElementBase::TREE_PATH_BASE),
-  // with a leading 1 so that "root" and "first son of the root" do not collide. 4 bits cover the
-  // pyramid's ten sons; an int64 then holds 15 levels, far beyond any reachable refinement depth.
-  std::vector<std::int64_t> Mesh::get_element_structural_keys()
+  // (root index, path words...) for every element, in local element order, the path packed into
+  // `width` words as pack_structural_path does. width 0 means as many as the deepest element here
+  // needs (structural_key_width(get_structural_path_depth())). Elements without a root index get -1.
+  std::vector<std::int64_t> Mesh::get_element_structural_keys(unsigned width)
   {
-    std::vector<std::int64_t> res(2 * this->nelement(), -1);
+    if (!width)
+      width = structural_key_width(this->get_structural_path_depth());
+    std::vector<std::int64_t> res;
+    res.reserve((size_t)(1 + width) * this->nelement());
+    std::vector<unsigned char> digits;
     for (unsigned ie = 0; ie < this->nelement(); ie++)
     {
-      std::int64_t root = -1, path = 1;
-      if (!element_structural_key(this->element_pt(ie), root, path))
+      std::int64_t root = -1;
+      if (!element_structural_key(this->element_pt(ie), root, digits))
       {
         root = -1;
-        path = packed_path_of(this->element_pt(ie));
+        digits = digit_path_of(this->element_pt(ie));
       }
-      res[2 * ie] = root;
-      res[2 * ie + 1] = path;
+      res.push_back(root);
+      pack_structural_path(digits, width, res);
     }
     return res;
+  }
+
+  // The number of levels of the deepest element's structural path, 0 for an unrefined mesh.
+  unsigned Mesh::get_structural_path_depth()
+  {
+    size_t depth = 0;
+    std::vector<unsigned char> digits;
+    for (unsigned ie = 0; ie < this->nelement(); ie++)
+    {
+      std::int64_t root = -1;
+      if (!element_structural_key(this->element_pt(ie), root, digits))
+        digits = digit_path_of(this->element_pt(ie));
+      depth = std::max(depth, digits.size());
+    }
+    return (unsigned)depth;
   }
 
   // The refinement path of e, read root -> leaf, as one entry per level (the index of the element
@@ -493,10 +538,10 @@ namespace pyoomph
   // through their bulk element (InterfaceMesh::get_interface_element_structural_keys) and the bulk
   // list through get_element_structural_keys(), so both see the stamp and neither has to know that
   // Problem::distribute() has re-rooted the tree underneath them.
-  bool Mesh::element_structural_key(oomph::GeneralisedElement *e, std::int64_t &root_index, std::int64_t &path)
+  bool Mesh::element_structural_key(oomph::GeneralisedElement *e, std::int64_t &root_index, std::vector<unsigned char> &path)
   {
     BulkElementBase *be = dynamic_cast<BulkElementBase *>(e);
-    if (be && be->global_root_index >= 0 && be->global_root_path >= 0)
+    if (be && be->global_root_index >= 0 && be->global_root_path_stamped)
     {
       root_index = be->global_root_index;
       path = be->global_root_path;
@@ -506,7 +551,7 @@ namespace pyoomph
     if (!r || r->global_base_index < 0)
       return false;
     root_index = r->global_base_index;
-    path = packed_path_of(e);
+    path = digit_path_of(e);
     return true;
   }
 
@@ -563,52 +608,54 @@ namespace pyoomph
     roots.clear();
     lengths.clear();
     data.clear();
-    std::map<std::int64_t, std::set<std::int64_t>> paths_of_root; // ordered, so the roots come out ascending
+    typedef std::vector<unsigned char> Path;
+    std::map<std::int64_t, std::set<Path>> paths_of_root; // ordered, so the roots come out ascending
+    Path p;
     for (unsigned ie = 0; ie < this->nelement(); ie++)
     {
-      std::int64_t r = -1, p = 1;
+      std::int64_t r = -1;
       if (!element_structural_key(this->element_pt(ie), r, p))
         continue; // unaddressable, exactly as the old live-root lookup skipped a rootless element
-      std::set<std::int64_t> &present = paths_of_root[r];
+      std::set<Path> &present = paths_of_root[r];
       // Insert the element and then its ancestors. Stopping at the first path already present keeps
       // this linear in the number of elements rather than in elements x depth.
-      // The father of q is (q - 1) / BASE, not q / BASE: the digits run 1..BASE-1, so the last son of
-      // a father (digit BASE-1 would be fine, but with base 8 the octree's son 7 WAS digit 8) must not
-      // round up to the next father's path. q / 8 did exactly that for son 7, inserting a phantom path
-      // that a rank holding only part of a tree then reported as an extra son.
-      for (std::int64_t q = p; q >= 1; q = (q - 1) / BulkElementBase::TREE_PATH_BASE)
+      while (true)
       {
-        if (!present.insert(q).second)
+        if (!present.insert(p).second || p.empty())
           break;
-        if (q == 1)
-          break;
+        p.pop_back();
       }
     }
     for (auto &entry : paths_of_root)
     {
-      const std::set<std::int64_t> &present = entry.second;
+      const std::set<Path> &present = entry.second;
       roots.push_back(entry.first);
       size_t before = data.size();
-      // Paths deeper than the int64 can hold were refused when they were formed (append_tree_path),
-      // so path * B below cannot overflow for a path that is actually present.
-      const std::int64_t deepest = *present.rbegin();
-      std::function<void(std::int64_t)> walk = [&](std::int64_t path)
+      // Number of sons of each present path: one more than the highest son index present below it.
+      std::map<Path, int> nsons;
+      for (const Path &q : present)
       {
-        // Son s of path is path*BASE+(s+1); 4 bits per level, so at most 15 sons.
-        const std::int64_t B = BulkElementBase::TREE_PATH_BASE;
-        int ns = 0;
-        if (path <= (deepest - 1) / B) // otherwise no son of path can be present
-          for (int s = 0; s < BulkElementBase::TREE_PATH_MAX_SONS; s++)
-            if (present.count(path * B + (s + 1)))
-              ns = s + 1;
+        if (q.empty())
+          continue;
+        Path father(q.begin(), q.end() - 1);
+        int &ns = nsons[father];
+        ns = std::max(ns, (int)q.back() + 1);
+      }
+      // Preorder walk. Recursion depth is the tree depth, not the number of elements.
+      Path cur;
+      std::function<void()> walk = [&]()
+      {
+        auto it = nsons.find(cur);
+        int ns = (it == nsons.end() ? 0 : it->second);
         data.push_back(ns);
         for (int s = 0; s < ns; s++)
-          walk(path * B + (s + 1));
+        {
+          cur.push_back((unsigned char)s);
+          walk();
+          cur.pop_back();
+        }
       };
-      if (present.count(1))
-        walk(1);
-      else
-        data.push_back(0); // cannot happen: path 1 is the ancestor of every element of this root
+      walk(); // path {} is the ancestor of every element of this root, so it is always present
       lengths.push_back((int)(data.size() - before));
     }
   }
@@ -7879,40 +7926,64 @@ namespace pyoomph
     return code;
   }
 
-  std::vector<std::int64_t> InterfaceMesh::get_interface_element_structural_keys()
+  // The bulk element an interface element ultimately hangs off, with the face index of every level on
+  // the way (innermost first). An interface of an interface hangs off a face element, which has no
+  // refinement tree and no base index of its own, so asking it for a structural key yields nothing and
+  // the state file refused to be written at all. Descend instead until a genuine bulk element is reached.
+  static oomph::FiniteElement *interface_bulk_element(oomph::GeneralisedElement *el, std::vector<int> &faces)
   {
-    std::vector<std::int64_t> res;
-    res.reserve(3 * this->nelement());
+    faces.clear();
+    InterfaceElementBase *e = dynamic_cast<InterfaceElementBase *>(el);
+    if (!e)
+      return NULL;
+    oomph::FiniteElement *cur = e;
+    while (InterfaceElementBase *iel = dynamic_cast<InterfaceElementBase *>(cur))
+    {
+      faces.push_back(iel->face_index());
+      cur = iel->bulk_element_pt();
+    }
+    return cur;
+  }
+
+  unsigned InterfaceMesh::get_structural_path_depth()
+  {
+    size_t depth = 0;
+    std::vector<int> faces;
+    std::vector<unsigned char> digits;
     for (unsigned ie = 0; ie < this->nelement(); ie++)
     {
-      std::int64_t root = -1, path = -1, face = -1;
-      InterfaceElementBase *e = dynamic_cast<InterfaceElementBase *>(this->element_pt(ie));
-      if (e)
+      oomph::FiniteElement *bulk = interface_bulk_element(this->element_pt(ie), faces);
+      std::int64_t root = -1;
+      if (bulk && Mesh::element_structural_key(bulk, root, digits))
+        depth = std::max(depth, digits.size());
+    }
+    return (unsigned)depth;
+  }
+
+  // (root index, path words..., face) per element; width as in Mesh::get_element_structural_keys.
+  std::vector<std::int64_t> InterfaceMesh::get_interface_element_structural_keys(unsigned width)
+  {
+    if (!width)
+      width = Mesh::structural_key_width(this->get_structural_path_depth());
+    std::vector<std::int64_t> res;
+    res.reserve((size_t)(2 + width) * this->nelement());
+    std::vector<int> faces;
+    std::vector<unsigned char> digits;
+    for (unsigned ie = 0; ie < this->nelement(); ie++)
+    {
+      oomph::FiniteElement *bulk = interface_bulk_element(this->element_pt(ie), faces);
+      std::int64_t root = -1;
+      if (bulk && Mesh::element_structural_key(bulk, root, digits))
       {
-        // An interface of an interface hangs off a face element, which has no refinement tree and no
-        // base index of its own, so asking it for a structural key yields nothing and the state file
-        // refused to be written at all. Descend instead until a genuine bulk element is reached,
-        // collecting the face index of every level on the way.
-        std::vector<int> faces;
-        oomph::FiniteElement *cur = e;
-        while (InterfaceElementBase *iel = dynamic_cast<InterfaceElementBase *>(cur))
-        {
-          faces.push_back(iel->face_index());
-          cur = iel->bulk_element_pt();
-        }
-        if (Mesh::element_structural_key(cur, root, path))
-        {
-          face = pack_face_chain(faces);
-        }
-        else
-        {
-          root = -1;
-          path = -1;
-        }
+        res.push_back(root);
+        Mesh::pack_structural_path(digits, width, res);
+        res.push_back(pack_face_chain(faces));
       }
-      res.push_back(root);
-      res.push_back(path);
-      res.push_back(face);
+      else
+      {
+        for (unsigned k = 0; k < 2 + width; k++)
+          res.push_back(-1);
+      }
     }
     return res;
   }

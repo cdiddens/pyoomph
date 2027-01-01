@@ -33,7 +33,10 @@ wrote it. Everything here is therefore addressed by keys a process can compute f
 alone and that a serial run computes identically:
 
 * an **element** by ``(index of its root in the undistributed base mesh, path through the refinement
-  tree)`` - see ``Mesh.assign_global_base_element_indices`` and ``Mesh.get_element_structural_keys``;
+  tree)`` - see ``Mesh.assign_global_base_element_indices`` and ``Mesh.get_element_structural_keys``.
+  The path is packed into as many int64 words as the deepest element needs, 15 levels each, so a key
+  is ``(root, word_0, ..., word_{W-1})``; W is the same for all records of one mesh and is implied by
+  the shape of the key arrays in the file. Up to 15 levels, W is 1 and the file is that of format 0.1.7;
 * a **node** by the smallest ``(element key, local node index)`` among the elements holding it;
 * the **refinement** of a root by the shape of its tree (preorder son counts) rather than by
   oomph-lib's level-wise element numbers, which are relative to whatever the local mesh contains.
@@ -65,6 +68,46 @@ if TYPE_CHECKING:
 _PATH_BASE = 16
 _PATH_MAX_SONS = _PATH_BASE - 1
 _LEGACY_PATH_BASE = 8
+# BulkElementBase::TREE_PATH_LEVELS_PER_WORD: levels per key word. A word is 1 followed by its digits,
+# so a word without digits is 1, and a key is widened by appending words of 1.
+_PATH_LEVELS_PER_WORD = 15
+
+
+def _key_width(depth: int) -> int:
+    """Key words a refinement path of `depth` levels needs (Mesh::structural_key_width)."""
+    return max(1, -(-int(depth) // _PATH_LEVELS_PER_WORD))
+
+
+def _agreed_key_width(depth: int, distributed: bool) -> int:
+    """_key_width of the deepest path on any rank. Collective on a distributed mesh: every record
+    gathered into one file must have the same number of words."""
+    width = _key_width(depth)
+    if distributed and get_mpi_nproc() > 1:
+        from mpi4py import MPI  # type:ignore # only reached on a distributed mesh, so mpi4py is there
+        comm = get_mpi_world_comm()
+        assert comm is not None
+        width = int(comm.allreduce(width, op=MPI.MAX))
+    return width
+
+
+def _widen_keys(keys: "NPAnyIntArray", first_word: int, width: int, new_width: int) -> "NPAnyIntArray":
+    """Pad the `width` path words starting at column `first_word` to `new_width` words with empty ones."""
+    keys = numpy.asarray(keys, dtype=numpy.int64)
+    if new_width <= width:
+        return keys
+    pad = numpy.ones((keys.shape[0], new_width - width), dtype=numpy.int64)
+    cut = first_word + width
+    return numpy.concatenate((keys[:, :cut], pad, keys[:, cut:]), axis=1)
+
+
+def _path_words_to_int(words: "Sequence[int]") -> int:
+    """The key words of one path -> the single unbounded packed path (1, then one digit s+1 per level)."""
+    path = int(words[0])
+    for w in words[1:]:
+        w = int(w)
+        ndigits = (w.bit_length() - 1) // 4  # a word is 1 followed by ndigits base-16 digits
+        path = path * _PATH_BASE ** ndigits + (w - _PATH_BASE ** ndigits)
+    return path
 
 
 def _rebase_path(path: int, old_base: int, new_base: int) -> int:
@@ -130,29 +173,33 @@ def _block_gather(data: NPFloatArray, lengths: NPAnyIntArray, take: NPAnyIntArra
 
 
 def _node_keys(mesh: "AnySpatialMesh", elem_keys: NPAnyIntArray, elem_nodes: NPAnyIntArray) -> NPAnyIntArray:
-    """For every node of the mesh, the smallest (root, path, local index) among its elements."""
+    """For every node of the mesh, the smallest (root, path words..., local index) among its elements."""
     nnode = mesh.nnode()
     nelem, stride = elem_nodes.shape
+    ncol = elem_keys.shape[1]  # root and the path words
     node_of = elem_nodes.reshape(-1)
     valid = node_of >= 0
     node_of = node_of[valid]
-    root_of = numpy.repeat(elem_keys[:, 0], stride)[valid]
-    path_of = numpy.repeat(elem_keys[:, 1], stride)[valid]
+    cols = [numpy.repeat(elem_keys[:, c], stride)[valid] for c in range(ncol)]
     local_of = numpy.tile(numpy.arange(stride, dtype=numpy.int64), nelem)[valid]
-    order = numpy.lexsort((local_of, path_of, root_of, node_of))
+    # lexsort: the LAST key is the primary one
+    order = numpy.lexsort(tuple([local_of] + cols[::-1] + [node_of]))
     node_sorted = node_of[order]
     first = numpy.concatenate(([True], node_sorted[1:] != node_sorted[:-1]))
     sel = order[first]
-    keys = numpy.zeros((nnode, 3), dtype=numpy.int64)
-    keys[node_of[sel]] = numpy.column_stack((root_of[sel], path_of[sel], local_of[sel]))
+    keys = numpy.zeros((nnode, ncol + 1), dtype=numpy.int64)
+    keys[node_of[sel]] = numpy.column_stack([c[sel] for c in cols] + [local_of[sel]])
     return keys
 
 
 def _lexicographically_smaller(b: NPAnyIntArray, a: NPAnyIntArray) -> NPBoolArray:
     """Row-wise b < a, comparing the columns in order."""
-    return ((b[:, 0] < a[:, 0]) |
-            ((b[:, 0] == a[:, 0]) & ((b[:, 1] < a[:, 1]) |
-                                     ((b[:, 1] == a[:, 1]) & (b[:, 2] < a[:, 2])))))
+    smaller = numpy.zeros(len(a), dtype=bool)
+    equal = numpy.ones(len(a), dtype=bool)
+    for c in range(a.shape[1]):
+        smaller |= equal & (b[:, c] < a[:, c])
+        equal &= b[:, c] == a[:, c]
+    return smaller
 
 
 def _agree_or_raise(error: "BaseException | None", distributed: bool, context: str) -> None:
@@ -215,7 +262,7 @@ def _reconcile_node_keys(mesh: "AnySpatialMesh", keys: NPAnyIntArray) -> NPAnyIn
                 payload.append(None)
                 continue
             idx = shared[p]
-            mine = numpy.full((len(idx), 3), absent, dtype=numpy.int64)
+            mine = numpy.full((len(idx), keys.shape[1]), absent, dtype=numpy.int64)
             here = idx >= 0
             mine[here] = keys[idx[here]]
             payload.append(mine)
@@ -259,7 +306,9 @@ def _owned_elements(mesh: "AnySpatialMesh") -> NPBoolArray:
 def _local_contribution(mesh: "AnySpatialMesh") -> dict[str, NPAnyArray]:
     """Everything this process contributes to the file, already reduced to what it owns."""
     nelem = mesh.nelement()
-    elem_keys = numpy.asarray(mesh.get_element_structural_keys(), dtype=numpy.int64).reshape(nelem, 2)
+    # First, before anything that could raise on one rank only: the width is agreed collectively.
+    width = _agreed_key_width(mesh.get_structural_path_depth(), _mesh_is_distributed(mesh))
+    elem_keys = numpy.asarray(mesh.get_element_structural_keys(width), dtype=numpy.int64).reshape(nelem, 1 + width)
     flat, stride = mesh.get_element_node_indices()
     elem_nodes = numpy.asarray(flat, dtype=numpy.int64).reshape(nelem, int(stride)) if nelem else numpy.zeros((0, 1), dtype=numpy.int64)
     unaddressable: BaseException | None = None
@@ -448,7 +497,8 @@ def save_interface_state(mesh: "InterfaceMesh", state: "DumpFile", check_consist
     pairs facets across ranks with. Halo copies are skipped: their owner writes them."""
     distributed = _mesh_is_distributed(mesh)
     nelem = mesh.nelement()
-    keys = numpy.asarray(mesh.get_interface_element_structural_keys(), dtype=numpy.int64).reshape(nelem, 3)
+    width = _agreed_key_width(mesh.get_structural_path_depth(), distributed)
+    keys = numpy.asarray(mesh.get_interface_element_structural_keys(width), dtype=numpy.int64).reshape(nelem, 2 + width)
     unaddressable: BaseException | None = None
     if nelem and numpy.any(keys[:, 0] < 0):
         unaddressable = StateFileInconsistency(
@@ -503,7 +553,11 @@ def apply_interface_state(mesh: "InterfaceMesh", keys: "NPAnyIntArray", lens: "N
     nelem = mesh.nelement()
     if not nelem or not len(keys):
         return 0
-    mine = numpy.asarray(mesh.get_interface_element_structural_keys(), dtype=numpy.int64).reshape(nelem, 3)
+    keys = numpy.asarray(keys, dtype=numpy.int64)
+    file_width = keys.shape[1] - 2
+    width = max(file_width, _key_width(mesh.get_structural_path_depth()))
+    keys = _widen_keys(keys, 1, file_width, width)
+    mine = numpy.asarray(mesh.get_interface_element_structural_keys(width), dtype=numpy.int64).reshape(nelem, 2 + width)
     index = {tuple(int(c) for c in k): i for i, k in enumerate(numpy.asarray(keys, dtype=numpy.int64))}
     offsets = numpy.concatenate(([0], numpy.cumsum(numpy.asarray(lens, dtype=numpy.int64))))
     # Start from what the mesh currently holds and substitute the blocks the file speaks for.
@@ -587,10 +641,11 @@ def _replay_refinement(mesh: "AnySpatialMesh", roots: NPAnyIntArray, sig_lens: N
         nsons.update(_decode_signature(int(r), sig_data[offs[i]:offs[i + 1]]))
     distributed = _mesh_is_distributed(mesh)
     while True:
-        keys = numpy.asarray(mesh.get_element_structural_keys(), dtype=numpy.int64).reshape(mesh.nelement(), 2)
+        width = _key_width(mesh.get_structural_path_depth())
+        keys = numpy.asarray(mesh.get_element_structural_keys(width), dtype=numpy.int64).reshape(mesh.nelement(), 1 + width)
         # Every element of the mesh is a leaf, so anything the file describes as having sons must be split.
         # Halo elements are refined along with the owned ones, which is what keeps the local trees whole.
-        to_refine = [i for i, (r, p) in enumerate(keys) if nsons.get((int(r), int(p)), 0) > 0]
+        to_refine = [i for i, k in enumerate(keys) if nsons.get((int(k[0]), _path_words_to_int(k[1:])), 0) > 0]
         # The number of rounds is agreed, not decided locally: the refinement is collective, and the
         # partitions do not run out of work at the same time - a process whose own share is already at
         # its final depth would otherwise leave the loop while the others call into the next round.
@@ -630,7 +685,12 @@ def load_mesh_state(mesh: "BulkTemplateMesh", state: "DumpFile") -> None:
     for name in ("node_keys", "elem_keys"):
         read[name] = _rebase_paths(read[name], 1, state)
 
-    while not mesh.unrefine_uniformly():  # down to the base mesh, then replay
+    # Down to the base mesh, then replay. The end of the loop is agreed, like the rounds of the replay:
+    # unrefine_uniformly is collective on a distributed mesh, and a rank whose share is shallower reaches
+    # the base first. Left on its own it went on into the replay's collectives while the others were
+    # still unrefining - a deadlock, e.g. when loading into a mesh that had been adapted beforehand.
+    distributed = _mesh_is_distributed(mesh)
+    while _any_rank(not mesh.unrefine_uniformly(), distributed):
         pass
     _replay_refinement(mesh, read["roots"], read["sig_lens"], read["sig_data"])
     # The replay bypasses adapt_finalise(), so the nodes it created carry no interface topological id
@@ -643,7 +703,13 @@ def load_mesh_state(mesh: "BulkTemplateMesh", state: "DumpFile") -> None:
         im.rebuild_after_adapt()
 
     nelem = mesh.nelement()
-    elem_keys = numpy.asarray(mesh.get_element_structural_keys(), dtype=numpy.int64).reshape(nelem, 2)
+    # The file's key width is the shape of its key arrays. After the replay this mesh has the same depth,
+    # so the widths agree; widening covers the case that they do not rather than failing on the shape.
+    file_width = read["elem_keys"].shape[1] - 1 if numpy.ndim(read["elem_keys"]) == 2 else 1
+    width = max(file_width, _key_width(mesh.get_structural_path_depth()))
+    read["elem_keys"] = _widen_keys(read["elem_keys"], 1, file_width, width)
+    read["node_keys"] = _widen_keys(read["node_keys"], 1, file_width, width)
+    elem_keys = numpy.asarray(mesh.get_element_structural_keys(width), dtype=numpy.int64).reshape(nelem, 1 + width)
     flat, stride = mesh.get_element_node_indices()
     elem_nodes = numpy.asarray(flat, dtype=numpy.int64).reshape(nelem, int(stride)) if nelem else numpy.zeros((0, 1), dtype=numpy.int64)
     my_node_keys = _reconcile_node_keys(mesh, _node_keys(mesh, elem_keys, elem_nodes))

@@ -5567,8 +5567,24 @@ namespace pyoomph
 			if (!any_halo) return;
 		}
 
-		// key = [skeleton index, root element index, packed refinement path, face index]
-		const int KEY = 4;
+		// key = [skeleton index, root element index, refinement path words..., face index]. The number
+		// of path words is agreed over the ranks, so that every key has the same length on the wire.
+		unsigned path_words = 1;
+		{
+			unsigned depth = 0;
+			std::int64_t r;
+			std::vector<unsigned char> digits;
+			for (size_t s = 0; s < skels.size(); s++)
+				for (unsigned e = 0; e < skels[s]->nelement(); e++)
+				{
+					oomph::FaceElement *fe = dynamic_cast<oomph::FaceElement *>(skels[s]->element_pt(e));
+					if (fe && fe->bulk_element_pt() && Mesh::element_structural_key(fe->bulk_element_pt(), r, digits))
+						depth = std::max(depth, (unsigned)digits.size());
+				}
+			unsigned mine_w = Mesh::structural_key_width(depth);
+			MPI_Allreduce(&mine_w, &path_words, 1, MPI_UNSIGNED, MPI_MAX, comm);
+		}
+		const int KEY = 3 + (int)path_words;
 		std::string err;
 		std::map<std::vector<std::int64_t>, oomph::GeneralisedElement *> mine; // the facets this rank owns
 		std::vector<std::vector<std::int64_t>> to_owner(nproc);
@@ -5582,9 +5598,12 @@ namespace pyoomph
 				oomph::FaceElement *fe = dynamic_cast<oomph::FaceElement *>(skels[s]->element_pt(e));
 				if (!fe) { err = "Internal error: the interior-facet skeleton holds an element that is not a FaceElement."; break; }
 				BulkElementBase *near_el = dynamic_cast<BulkElementBase *>(fe->bulk_element_pt());
-				std::vector<std::int64_t> key(KEY, 0);
-				key[0] = (std::int64_t)s;
-				if (!near_el || !Mesh::element_structural_key(near_el, key[1], key[2]))
+				std::vector<std::int64_t> key;
+				key.reserve(KEY);
+				key.push_back((std::int64_t)s);
+				std::int64_t root = -1;
+				std::vector<unsigned char> digits;
+				if (!near_el || !Mesh::element_structural_key(near_el, root, digits))
 				{
 					err = "Interior-facet fields on a distributed problem need the base element numbers, which are "
 						  "assigned before the distribution (Mesh::assign_global_base_element_indices). The mesh "
@@ -5592,7 +5611,9 @@ namespace pyoomph
 						  "shared facet cannot agree on which facet it is.";
 					break;
 				}
-				key[3] = (std::int64_t)fe->face_index();
+				key.push_back(root);
+				Mesh::pack_structural_path(digits, path_words, key);
+				key.push_back((std::int64_t)fe->face_index());
 				if (!fe->is_halo())
 				{
 					if (!mine.insert(std::make_pair(key, skels[s]->element_pt(e))).second)

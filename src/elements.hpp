@@ -763,25 +763,30 @@ namespace pyoomph
     // returns -1), which made every element of a distributed mesh unaddressable and the state file
     // refuse to be written. Inherited from the father by refinement, so it survives adaptivity too.
     long global_root_index = -1;
-    // ... and the packed path from that root down to this element, stamped at the same moment and for
-    // the same reason. Problem::distribute() re-roots the forest at whatever the leaves are when it is
-    // called -- oomph says so itself, next to Base_mesh_element_number_plus_one: "these elements become
-    // roots on each of the processors involved in the distribution". The refinement history is gone
-    // from the tree afterwards, so a live walk answers "root, no steps" for every element and 240 of
-    // 256 addresses collide. Only a stamp taken beforehand can still say where an element sits.
-    std::int64_t global_root_path = -1;
-    // The packing of global_root_path (and of every structural key): path = father_path * BASE + (son + 1),
-    // the root being 1. Base 16, i.e. 4 bits per level, because a pyramid has TEN sons (the red split) and
-    // the 3 bits that sufficed for an octree let sons 8 and 9 of one father collide with sons 0 and 1 of
-    // the next. The digits are 1..BASE-1, so the father of a path q is (q - 1) / BASE. int64 holds 15
-    // levels. A state file before format 0.1.7 holds base-8 paths; meshstate.py re-encodes them on load.
-    // Explicitly 64 bit: long is only 32 bit on Windows, where a path overflowed at level 8 - the
-    // state file then carried colliding keys, and get_all_refinement_signatures recursed until the
-    // stack overflowed.
+    // ... and the path from that root down to this element, stamped at the same moment and for the same
+    // reason. Problem::distribute() re-roots the forest at whatever the leaves are when it is called --
+    // oomph says so itself, next to Base_mesh_element_number_plus_one: "these elements become roots on
+    // each of the processors involved in the distribution". The refinement history is gone from the
+    // tree afterwards, so a live walk answers "root, no steps" for every element and 240 of 256
+    // addresses collide. Only a stamp taken beforehand can still say where an element sits.
+    //
+    // One entry per level, root -> leaf: the index of the element among its father's sons. Kept as the
+    // digits rather than packed into one integer, because any packing caps the depth - 15 levels at
+    // 4 bits per level in an int64, and 7 levels where long is 32 bit (Windows), which is where
+    // cantilever.py overflowed. Simulations are refined 20+ levels deep. Only the state file packs them,
+    // in as many words as the deepest element needs (Mesh::pack_structural_path).
+    std::vector<unsigned char> global_root_path;
+    bool global_root_path_stamped = false;
+    // The packing of a structural path into words (see Mesh::pack_structural_path): each word is
+    // 1 followed by up to TREE_PATH_LEVELS_PER_WORD digits, son s stored as s + 1, in base 16, i.e.
+    // word = father_word * BASE + (son + 1). Base 16, i.e. 4 bits per level, because a pyramid has TEN
+    // sons (the red split) and the 3 bits that sufficed for an octree let sons 8 and 9 of one father
+    // collide with sons 0 and 1 of the next. A path of at most 15 levels is a single word, exactly the
+    // packed path of format 0.1.7; an empty word is 1. A state file before format 0.1.7 holds base-8
+    // paths; meshstate.py re-encodes them on load.
     static const std::int64_t TREE_PATH_BASE = 16;
     static const int TREE_PATH_MAX_SONS = 15;
-    // Append son `which` (0-based) to a packed path, refusing a path that would not fit any more.
-    static std::int64_t append_tree_path(std::int64_t path, long which);
+    static const unsigned TREE_PATH_LEVELS_PER_WORD = 15;
     // Transient (per tesselated-numpy pass, cleared by Mesh::to_numpy / get_num_numpy_elemental_indices):
     // for each finer-neighbour hanging node registered on THIS element, its LOCAL coordinate in this element,
     // computed TOPOLOGICALLY by the finer neighbour from the tree neighbour finder (no physical geometry, no

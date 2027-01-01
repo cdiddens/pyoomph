@@ -412,15 +412,6 @@ namespace pyoomph
 	// RefineableWedgeElement, build_as_pyramid_son, build_as_brick_son) must call it themselves - all
 	// four used not to, so those sons came out of every refinement with their DG/DL/D0 data zero.
 	// dev_docs/dirichlet_parameter_derivative.md §2.3.
-	std::int64_t BulkElementBase::append_tree_path(std::int64_t path, long which)
-	{
-		if (which < 0 || which + 1 > TREE_PATH_MAX_SONS)
-			throw_runtime_error("Too many sons to pack into a refinement path");
-		if (path > (std::numeric_limits<std::int64_t>::max() - TREE_PATH_MAX_SONS) / TREE_PATH_BASE)
-			throw_runtime_error("The refinement is too deep to be addressed in a state file (at most 15 levels below the base mesh)");
-		return path * TREE_PATH_BASE + (which + 1);
-	}
-
 	void BulkElementBase::further_build()
 	{
 
@@ -438,11 +429,10 @@ namespace pyoomph
 		// Without this a mesh refined AFTER being distributed would hand out fresh elements with -1
 		// and become unwritable again - the stamp is only laid down while the mesh is still whole.
 		this->global_root_index = father->global_root_index;
-		// The son's address is the father's path with one more step appended, packed the way
-		// Mesh::get_element_structural_keys() packs it (TREE_PATH_BASE, +1 so that son 0 is not a
-		// no-op). Recomputing it from the tree is not an option once the mesh has been distributed:
-		// the tree no longer reaches back past the distribution.
-		if (father->global_root_path >= 0)
+		// The son's address is the father's path with one more step appended. Recomputing it from the
+		// tree is not an option once the mesh has been distributed: the tree no longer reaches back past
+		// the distribution. No depth limit here - the digits are only packed when a state file is written.
+		if (father->global_root_path_stamped)
 		{
 			long which = -1;
 			oomph::Tree *f = this->tree_pt() ? this->tree_pt()->father_pt() : NULL;
@@ -452,7 +442,11 @@ namespace pyoomph
 					if (f->son_pt(sn) == this->tree_pt()) { which = (long)sn; break; }
 			}
 			if (which >= 0)
-				this->global_root_path = append_tree_path(father->global_root_path, which);
+			{
+				this->global_root_path = father->global_root_path;
+				this->global_root_path.push_back((unsigned char)which);
+				this->global_root_path_stamped = true;
+			}
 		}
 
 		oomph::QuadTree *quadtree_pt = dynamic_cast<oomph::QuadTree *>(Tree_pt);

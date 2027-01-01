@@ -1308,14 +1308,18 @@ void PyReg_Mesh(nb::module_ &m)
 			 "Must be called before the problem is distributed, while the mesh still holds all of them: afterwards each process "
 			 "only sees its own share. The numbers address elements independently of the partition and are what makes state files "
 			 "interchangeable between serial and distributed runs")
-		.def("get_element_structural_keys",mesh_method([](pyoomph::Mesh *m)
+		.def("get_element_structural_keys",mesh_method([](pyoomph::Mesh *m, unsigned width)
 			 {
-			 auto v=m->get_element_structural_keys();
+			 auto v=m->get_element_structural_keys(width);
 			 auto arr=vector_to_ndarray(v);
-			 return arr; }),
-			 "For every element, in local element order, the pair (index of its root element in the undistributed base mesh, "
-			 "packed path through the refinement tree) as a flat array of 2*nelement entries. This addresses an element "
-			 "independently of the partition; see assign_global_base_element_indices")
+			 return arr; }), nb::arg("width")=0,
+			 "For every element, in local element order, the index of its root element in the undistributed base mesh followed "
+			 "by its path through the refinement tree packed into `width` words (15 levels per word), as a flat array of "
+			 "(1+width)*nelement entries. width=0 takes as many words as the deepest element here needs, see "
+			 "get_structural_path_depth. This addresses an element independently of the partition; see "
+			 "assign_global_base_element_indices")
+		.def("get_structural_path_depth",mesh_method([](pyoomph::Mesh *m) { return m->get_structural_path_depth(); }),
+			 "The number of refinement levels between the deepest element and its root in the base mesh")
 		.def("get_all_refinement_signatures",mesh_method([](pyoomph::Mesh *m)
 			 {
 			 std::vector<std::int64_t> roots; std::vector<int> lengths, data;
@@ -1960,12 +1964,15 @@ void PyReg_Mesh(nb::module_ &m)
 		.def("_connect_interface_elements_by_kdtree",handle_method<InterfaceMeshHandle>([](pyoomph::InterfaceMesh *self, MeshHandleBase *other)
 			 { self->connect_interface_elements_by_kdtree(dynamic_cast<pyoomph::InterfaceMesh *>(other->mesh())); }), nb::arg("other"), "Connects this interface mesh's elements to the spatially closest elements of another interface mesh using a kd-tree search, e.g. to set up two-sided interfaces")
 		.def("rebuild_after_adapt",handle_method<InterfaceMeshHandle>(&pyoomph::InterfaceMesh::rebuild_after_adapt), "Regenerates this interface mesh's elements after the adjacent bulk mesh has been adapted")
-		.def("get_interface_element_structural_keys",handle_method<InterfaceMeshHandle>([](pyoomph::InterfaceMesh *self)
+		.def("get_structural_path_depth",handle_method<InterfaceMeshHandle>([](pyoomph::InterfaceMesh *self) { return self->get_structural_path_depth(); }),
+			 "The number of refinement levels between the deepest bulk element this interface hangs off and its root")
+		.def("get_interface_element_structural_keys",handle_method<InterfaceMeshHandle>([](pyoomph::InterfaceMesh *self, unsigned width)
 			 {
-			 auto v=self->get_interface_element_structural_keys();
-			 return vector_to_ndarray(v); }),
-			 "For every element of this interface, in local element order, the triple (root element index in the undistributed "
-			 "base mesh, packed refinement path, face index in the bulk element) as a flat array of 3*nelement entries. A face "
+			 auto v=self->get_interface_element_structural_keys(width);
+			 return vector_to_ndarray(v); }), nb::arg("width")=0,
+			 "For every element of this interface, in local element order, the root element index in the undistributed base "
+			 "mesh, the refinement path packed into `width` words (0: as many as needed here) and the face index in the bulk "
+			 "element, as a flat array of (2+width)*nelement entries. A face "
 			 "element has no refinement tree of its own, so this addresses it through the bulk element it is attached to; the "
 			 "result is independent of the partition, which is what lets a state file written on one number of processes be "
 			 "read on another. Entries are -1 when the base element indices have not been assigned yet.")
