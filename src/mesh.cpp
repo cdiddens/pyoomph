@@ -160,14 +160,11 @@ namespace pyoomph
   // The packed path of e from its tree root, in the encoding get_element_structural_keys() documents:
   // one step per level, BulkElementBase::TREE_PATH_BASE (4 bits) each, +1 so son 0 is not a no-op, with a
   // leading 1 so that "root" and "first son of the root" differ. 1 means the element IS the root.
-  static long packed_path_of(oomph::GeneralisedElement *e)
+  static std::int64_t packed_path_of(oomph::GeneralisedElement *e)
   {
-    long path = 1;
+    std::int64_t path = 1;
     for (int step : refinement_path_of(e))
-    {
-      if (step + 1 > BulkElementBase::TREE_PATH_MAX_SONS) throw_runtime_error("Too many sons to pack into a refinement path");
-      path = path * BulkElementBase::TREE_PATH_BASE + (step + 1);
-    }
+      path = BulkElementBase::append_tree_path(path, step);
     return path;
   }
 
@@ -445,12 +442,12 @@ namespace pyoomph
   // index of each element within its father's sons, 4 bits per level (BulkElementBase::TREE_PATH_BASE),
   // with a leading 1 so that "root" and "first son of the root" do not collide. 4 bits cover the
   // pyramid's ten sons; an int64 then holds 15 levels, far beyond any reachable refinement depth.
-  std::vector<long> Mesh::get_element_structural_keys()
+  std::vector<std::int64_t> Mesh::get_element_structural_keys()
   {
-    std::vector<long> res(2 * this->nelement(), -1);
+    std::vector<std::int64_t> res(2 * this->nelement(), -1);
     for (unsigned ie = 0; ie < this->nelement(); ie++)
     {
-      long root = -1, path = 1;
+      std::int64_t root = -1, path = 1;
       if (!element_structural_key(this->element_pt(ie), root, path))
       {
         root = -1;
@@ -496,7 +493,7 @@ namespace pyoomph
   // through their bulk element (InterfaceMesh::get_interface_element_structural_keys) and the bulk
   // list through get_element_structural_keys(), so both see the stamp and neither has to know that
   // Problem::distribute() has re-rooted the tree underneath them.
-  bool Mesh::element_structural_key(oomph::GeneralisedElement *e, long &root_index, long &path)
+  bool Mesh::element_structural_key(oomph::GeneralisedElement *e, std::int64_t &root_index, std::int64_t &path)
   {
     BulkElementBase *be = dynamic_cast<BulkElementBase *>(e);
     if (be && be->global_root_index >= 0 && be->global_root_path >= 0)
@@ -561,25 +558,25 @@ namespace pyoomph
   // One pass over the elements for all roots together: doing it per root meant re-scanning the whole
   // element vector to find that root, which is quadratic and dominated the writing of a state file
   // (222 ms of 228 ms on a 900-element mesh).
-  void Mesh::get_all_refinement_signatures(std::vector<long> &roots, std::vector<int> &lengths, std::vector<int> &data)
+  void Mesh::get_all_refinement_signatures(std::vector<std::int64_t> &roots, std::vector<int> &lengths, std::vector<int> &data)
   {
     roots.clear();
     lengths.clear();
     data.clear();
-    std::map<long, std::set<long>> paths_of_root; // ordered, so the roots come out ascending
+    std::map<std::int64_t, std::set<std::int64_t>> paths_of_root; // ordered, so the roots come out ascending
     for (unsigned ie = 0; ie < this->nelement(); ie++)
     {
-      long r = -1, p = 1;
+      std::int64_t r = -1, p = 1;
       if (!element_structural_key(this->element_pt(ie), r, p))
         continue; // unaddressable, exactly as the old live-root lookup skipped a rootless element
-      std::set<long> &present = paths_of_root[r];
+      std::set<std::int64_t> &present = paths_of_root[r];
       // Insert the element and then its ancestors. Stopping at the first path already present keeps
       // this linear in the number of elements rather than in elements x depth.
       // The father of q is (q - 1) / BASE, not q / BASE: the digits run 1..BASE-1, so the last son of
       // a father (digit BASE-1 would be fine, but with base 8 the octree's son 7 WAS digit 8) must not
       // round up to the next father's path. q / 8 did exactly that for son 7, inserting a phantom path
       // that a rank holding only part of a tree then reported as an extra son.
-      for (long q = p; q >= 1; q = (q - 1) / BulkElementBase::TREE_PATH_BASE)
+      for (std::int64_t q = p; q >= 1; q = (q - 1) / BulkElementBase::TREE_PATH_BASE)
       {
         if (!present.insert(q).second)
           break;
@@ -589,17 +586,21 @@ namespace pyoomph
     }
     for (auto &entry : paths_of_root)
     {
-      const std::set<long> &present = entry.second;
+      const std::set<std::int64_t> &present = entry.second;
       roots.push_back(entry.first);
       size_t before = data.size();
-      std::function<void(long)> walk = [&](long path)
+      // Paths deeper than the int64 can hold were refused when they were formed (append_tree_path),
+      // so path * B below cannot overflow for a path that is actually present.
+      const std::int64_t deepest = *present.rbegin();
+      std::function<void(std::int64_t)> walk = [&](std::int64_t path)
       {
         // Son s of path is path*BASE+(s+1); 4 bits per level, so at most 15 sons.
-        const long B = BulkElementBase::TREE_PATH_BASE;
+        const std::int64_t B = BulkElementBase::TREE_PATH_BASE;
         int ns = 0;
-        for (int s = 0; s < BulkElementBase::TREE_PATH_MAX_SONS; s++)
-          if (present.count(path * B + (s + 1)))
-            ns = s + 1;
+        if (path <= (deepest - 1) / B) // otherwise no son of path can be present
+          for (int s = 0; s < BulkElementBase::TREE_PATH_MAX_SONS; s++)
+            if (present.count(path * B + (s + 1)))
+              ns = s + 1;
         data.push_back(ns);
         for (int s = 0; s < ns; s++)
           walk(path * B + (s + 1));
@@ -7878,13 +7879,13 @@ namespace pyoomph
     return code;
   }
 
-  std::vector<long> InterfaceMesh::get_interface_element_structural_keys()
+  std::vector<std::int64_t> InterfaceMesh::get_interface_element_structural_keys()
   {
-    std::vector<long> res;
+    std::vector<std::int64_t> res;
     res.reserve(3 * this->nelement());
     for (unsigned ie = 0; ie < this->nelement(); ie++)
     {
-      long root = -1, path = -1, face = -1;
+      std::int64_t root = -1, path = -1, face = -1;
       InterfaceElementBase *e = dynamic_cast<InterfaceElementBase *>(this->element_pt(ie));
       if (e)
       {

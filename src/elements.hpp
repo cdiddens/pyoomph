@@ -23,6 +23,8 @@ The main author may be contacted at c.diddens@utwente.nl
 #pragma once
 #include <chrono>
 #include <atomic>
+#include <cstdint>
+#include <limits>
 #include "exception.hpp"
 #include "jitbridge.h"
 #include "thread_state.hpp"
@@ -767,14 +769,19 @@ namespace pyoomph
     // roots on each of the processors involved in the distribution". The refinement history is gone
     // from the tree afterwards, so a live walk answers "root, no steps" for every element and 240 of
     // 256 addresses collide. Only a stamp taken beforehand can still say where an element sits.
-    long global_root_path = -1;
+    std::int64_t global_root_path = -1;
     // The packing of global_root_path (and of every structural key): path = father_path * BASE + (son + 1),
     // the root being 1. Base 16, i.e. 4 bits per level, because a pyramid has TEN sons (the red split) and
     // the 3 bits that sufficed for an octree let sons 8 and 9 of one father collide with sons 0 and 1 of
     // the next. The digits are 1..BASE-1, so the father of a path q is (q - 1) / BASE. int64 holds 15
     // levels. A state file before format 0.1.7 holds base-8 paths; meshstate.py re-encodes them on load.
-    static const long TREE_PATH_BASE = 16;
+    // Explicitly 64 bit: long is only 32 bit on Windows, where a path overflowed at level 8 - the
+    // state file then carried colliding keys, and get_all_refinement_signatures recursed until the
+    // stack overflowed.
+    static const std::int64_t TREE_PATH_BASE = 16;
     static const int TREE_PATH_MAX_SONS = 15;
+    // Append son `which` (0-based) to a packed path, refusing a path that would not fit any more.
+    static std::int64_t append_tree_path(std::int64_t path, long which);
     // Transient (per tesselated-numpy pass, cleared by Mesh::to_numpy / get_num_numpy_elemental_indices):
     // for each finer-neighbour hanging node registered on THIS element, its LOCAL coordinate in this element,
     // computed TOPOLOGICALLY by the finer neighbour from the tree neighbour finder (no physical geometry, no

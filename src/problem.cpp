@@ -5464,15 +5464,15 @@ namespace pyoomph
 		}
 
 		// The same exchange for 64-bit payloads. The interior-facet keys need it: a packed refinement
-		// path is 3 bits per level, which leaves an int32 with about ten levels of headroom.
+		// path is 4 bits per level, which leaves an int32 (and a Windows long) with about seven levels of headroom.
 		static void facet_alltoall_longs(MPI_Comm comm, unsigned nproc, unsigned my_rank, int tag,
-										 const std::vector<std::vector<long>> &send,
-										 std::vector<std::vector<long>> &recv)
+										 const std::vector<std::vector<std::int64_t>> &send,
+										 std::vector<std::vector<std::int64_t>> &recv)
 		{
 			std::vector<int> sn(nproc, 0), rn(nproc, 0);
 			for (unsigned p = 0; p < nproc; p++) sn[p] = (int)send[p].size();
 			MPI_Alltoall(sn.data(), 1, MPI_INT, rn.data(), 1, MPI_INT, comm);
-			recv.assign(nproc, std::vector<long>());
+			recv.assign(nproc, std::vector<std::int64_t>());
 			std::vector<MPI_Request> reqs;
 			reqs.reserve(2 * nproc);
 			for (unsigned p = 0; p < nproc; p++)
@@ -5481,13 +5481,13 @@ namespace pyoomph
 				if (sn[p])
 				{
 					reqs.push_back(MPI_Request());
-					MPI_Isend(const_cast<long *>(send[p].data()), sn[p], MPI_LONG, (int)p, tag, comm, &reqs.back());
+					MPI_Isend(const_cast<std::int64_t *>(send[p].data()), sn[p], MPI_INT64_T, (int)p, tag, comm, &reqs.back());
 				}
 				if (rn[p])
 				{
 					recv[p].resize(rn[p]);
 					reqs.push_back(MPI_Request());
-					MPI_Irecv(recv[p].data(), rn[p], MPI_LONG, (int)p, tag, comm, &reqs.back());
+					MPI_Irecv(recv[p].data(), rn[p], MPI_INT64_T, (int)p, tag, comm, &reqs.back());
 				}
 			}
 			if (!reqs.empty()) MPI_Waitall((int)reqs.size(), reqs.data(), MPI_STATUSES_IGNORE);
@@ -5570,10 +5570,10 @@ namespace pyoomph
 		// key = [skeleton index, root element index, packed refinement path, face index]
 		const int KEY = 4;
 		std::string err;
-		std::map<std::vector<long>, oomph::GeneralisedElement *> mine; // the facets this rank owns
-		std::vector<std::vector<long>> to_owner(nproc);
+		std::map<std::vector<std::int64_t>, oomph::GeneralisedElement *> mine; // the facets this rank owns
+		std::vector<std::vector<std::int64_t>> to_owner(nproc);
 		std::vector<std::vector<oomph::GeneralisedElement *>> my_halo_facet(nproc);
-		std::vector<std::vector<std::vector<long>>> my_halo_key(nproc);
+		std::vector<std::vector<std::vector<std::int64_t>>> my_halo_key(nproc);
 		for (size_t s = 0; s < skels.size() && err.empty(); s++)
 		{
 			const unsigned ne = skels[s]->nelement();
@@ -5582,8 +5582,8 @@ namespace pyoomph
 				oomph::FaceElement *fe = dynamic_cast<oomph::FaceElement *>(skels[s]->element_pt(e));
 				if (!fe) { err = "Internal error: the interior-facet skeleton holds an element that is not a FaceElement."; break; }
 				BulkElementBase *near_el = dynamic_cast<BulkElementBase *>(fe->bulk_element_pt());
-				std::vector<long> key(KEY, 0);
-				key[0] = (long)s;
+				std::vector<std::int64_t> key(KEY, 0);
+				key[0] = (std::int64_t)s;
 				if (!near_el || !Mesh::element_structural_key(near_el, key[1], key[2]))
 				{
 					err = "Interior-facet fields on a distributed problem need the base element numbers, which are "
@@ -5592,7 +5592,7 @@ namespace pyoomph
 						  "shared facet cannot agree on which facet it is.";
 					break;
 				}
-				key[3] = (long)fe->face_index();
+				key[3] = (std::int64_t)fe->face_index();
 				if (!fe->is_halo())
 				{
 					if (!mine.insert(std::make_pair(key, skels[s]->element_pt(e))).second)
@@ -5615,7 +5615,7 @@ namespace pyoomph
 		// Everything above is per-rank; everything below communicates. Agree first.
 		collective_throw(err);
 
-		std::vector<std::vector<long>> recv;
+		std::vector<std::vector<std::int64_t>> recv;
 		facet_alltoall_longs(comm, nproc, my_rank, 90, to_owner, recv);
 
 		// The HALO side: this rank's facets owned by p, ordered by key.
@@ -5629,7 +5629,7 @@ namespace pyoomph
 			for (unsigned i = 0; i < order.size(); i++)
 			{
 				oomph::GeneralisedElement *el = my_halo_facet[p][order[i]];
-				const long si = my_halo_key[p][order[i]][0];
+				const std::int64_t si = my_halo_key[p][order[i]][0];
 				// add_root_halo_element_pt() also (re)sets the element's halo flag, which is already what
 				// build_face_element gave it; the internal Data is what actually needs marking.
 				skels[(size_t)si]->add_root_halo_element_pt(p, el);
@@ -5641,13 +5641,13 @@ namespace pyoomph
 		for (unsigned p = 0; p < nproc; p++)
 		{
 			if (p == my_rank || recv[p].empty()) continue;
-			std::vector<std::vector<long>> keys;
+			std::vector<std::vector<std::int64_t>> keys;
 			for (size_t i = 0; i + KEY <= recv[p].size(); i += KEY)
-				keys.push_back(std::vector<long>(recv[p].begin() + i, recv[p].begin() + i + KEY));
+				keys.push_back(std::vector<std::int64_t>(recv[p].begin() + i, recv[p].begin() + i + KEY));
 			std::sort(keys.begin(), keys.end());
 			for (size_t i = 0; i < keys.size(); i++)
 			{
-				std::map<std::vector<long>, oomph::GeneralisedElement *>::iterator f = mine.find(keys[i]);
+				std::map<std::vector<std::int64_t>, oomph::GeneralisedElement *>::iterator f = mine.find(keys[i]);
 				if (f == mine.end())
 				{
 					// The two ranks disagree about which side of the facet is the near one, or about the

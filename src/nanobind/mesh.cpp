@@ -1318,7 +1318,7 @@ void PyReg_Mesh(nb::module_ &m)
 			 "independently of the partition; see assign_global_base_element_indices")
 		.def("get_all_refinement_signatures",mesh_method([](pyoomph::Mesh *m)
 			 {
-			 std::vector<long> roots; std::vector<int> lengths, data;
+			 std::vector<std::int64_t> roots; std::vector<int> lengths, data;
 			 m->get_all_refinement_signatures(roots,lengths,data);
 			 return std::make_tuple(vector_to_ndarray(roots),vector_to_ndarray(lengths),vector_to_ndarray(data)); }),
 			 "The refinement tree of every root element this mesh holds, ascending by global index: the roots, the length of "

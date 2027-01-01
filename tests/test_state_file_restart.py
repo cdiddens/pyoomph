@@ -110,6 +110,42 @@ def test_state_of_an_adaptively_refined_1d_mesh(tmp_path):
         assert numpy.array_equal(numpy.asarray(reader.get_history_dofs(0)), reference)
 
 
+class DeepLine1dProblem(Problem):
+    def define_problem(self):
+        self += LineMesh(N=2, size=1)
+        self += (Line1dEqs() + DirichletBC(u=0) @ "left") @ "domain"
+        self.max_refinement_level = 12
+        self.write_states = False
+
+
+def test_state_of_a_mesh_refined_beyond_32_bit_paths(tmp_path):
+    # A refinement path packs 4 bits per level. It was a C++ long, which is 32 bit on Windows: from
+    # level 8 on the keys overflowed, and get_all_refinement_signatures recursed until the stack
+    # overflowed (cantilever.py and temperature_conduction_propagation.py on the Windows wheel).
+    levels = 10
+    fname = str(tmp_path / "deep.dump")
+    with DeepLine1dProblem() as writer:
+        writer.set_output_directory(str(tmp_path / "wdeep"))
+        writer.initialise()
+        for _ in range(levels):
+            writer.refine_uniformly()
+        mesh = writer.get_mesh("domain")
+        assert mesh.nelement() == 2 * 2 ** levels
+        paths = numpy.asarray(mesh.get_element_structural_keys()).reshape(-1, 2)[:, 1]
+        assert paths.dtype == numpy.int64
+        assert paths.min() > 2 ** 32, "not deep enough to overflow a 32 bit path"
+        assert len(numpy.unique(paths)) == len(paths) // 2  # two roots, the same paths under each
+        writer.solve()
+        reference = numpy.asarray(writer.get_history_dofs(0))
+        writer.save_state(fname)
+
+    with DeepLine1dProblem() as reader:
+        reader.set_output_directory(str(tmp_path / "rdeep"))
+        reader.load_state(fname)
+        assert reader.get_mesh("domain").nelement() == 2 * 2 ** levels
+        assert numpy.array_equal(numpy.asarray(reader.get_history_dofs(0)), reference)
+
+
 class FacetValueEqs(InterfaceEquations):
     """A D0 field on an interface, pinned to a value that depends on where the interface is.
 
