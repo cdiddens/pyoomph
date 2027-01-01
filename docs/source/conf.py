@@ -6,7 +6,7 @@
 #  @section LICENSE
 #
 #  pyoomph - a multi-physics finite element framework based on oomph-lib and GiNaC
-#  Copyright (C) 2021-2026  Christian Diddens, Duarte Rocha & Maxim de Wildt
+#  Copyright (C) 2021-2027  Christian Diddens, Duarte Rocha & Maxim de Wildt
 #
 #  This program is free software: you can redistribute it and/or modify
 #  it under the terms of the GNU General Public License as published by
@@ -38,7 +38,7 @@ sys.path.insert(0, os.path.abspath('_ext'))
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#project-information
 
 project = 'pyoomph'
-copyright = '2026, Christian Diddens, Duarte Rocha & Maxim de Wildt'
+copyright = '2027, Christian Diddens, Duarte Rocha & Maxim de Wildt'
 author = 'Christian Diddens, Duarte Rocha & Maxim de Wildt'
 
 import re
