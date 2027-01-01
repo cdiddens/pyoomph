@@ -45,6 +45,66 @@ from .jit_cache import get_jit_cache, replace_possibly_loaded_library
 _TypeVarCompiler=TypeVar("_TypeVarCompiler",bound=type["BaseCCompiler"])
 
 
+def _mark_elf_stack_non_executable(path: str) -> bool:
+    """Give an ELF shared library a non-executable PT_GNU_STACK program header.
+
+    tcc writes no PT_GNU_STACK header at all, not even with ``-Wl,-z,noexecstack``, and without one
+    the loader assumes the library needs an executable stack. glibc 2.41 and newer refuse to dlopen
+    such a library ("cannot enable executable stack as shared object requires"), so every tcc-built
+    JIT library failed to load on Ubuntu 25.04+, Fedora 42+ etc.
+
+    tcc leaves no spare slot in the program header table, so the PT_GNU_RELRO entry is turned into
+    the PT_GNU_STACK one. RELRO only asks the loader to make the relocated data read-only
+    afterwards - losing it costs a hardening step, not function. PT_GNU_EH_FRAME is deliberately
+    left alone, since exceptions may have to unwind through the JIT code.
+
+    Returns True if the file now has a non-executable stack header (or is no ELF file at all).
+    """
+    import struct
+    PT_NULL, PT_GNU_STACK, PT_GNU_RELRO, PF_X = 0, 0x6474E551, 0x6474E552, 0x1
+    with open(path, "r+b") as f:
+        ident = f.read(16)
+        if len(ident) < 16 or ident[:4] != b"\x7fELF":
+            return True
+        is64 = ident[4] == 2
+        end = "<" if ident[5] == 1 else ">"
+        if is64:
+            f.seek(32)
+            (e_phoff,) = struct.unpack(end + "Q", f.read(8))
+            f.seek(54)
+        else:
+            f.seek(28)
+            (e_phoff,) = struct.unpack(end + "I", f.read(4))
+            f.seek(42)
+        e_phentsize, e_phnum = struct.unpack(end + "HH", f.read(4))
+        # Offset of p_flags inside one entry, and the layout of a non-executable stack entry
+        flags_off = 4 if is64 else 24
+        headers: list[tuple[int, int]] = []  # (file offset of the entry, p_type)
+        for i in range(e_phnum):
+            pos = e_phoff + i * e_phentsize
+            f.seek(pos)
+            (p_type,) = struct.unpack(end + "I", f.read(4))
+            headers.append((pos, p_type))
+        for pos, p_type in headers:
+            if p_type == PT_GNU_STACK:
+                f.seek(pos + flags_off)
+                (flags,) = struct.unpack(end + "I", f.read(4))
+                if flags & PF_X:
+                    f.seek(pos + flags_off)
+                    f.write(struct.pack(end + "I", flags & ~PF_X))
+                return True
+        for wanted in (PT_NULL, PT_GNU_RELRO):
+            for pos, p_type in headers:
+                if p_type == wanted:
+                    f.seek(pos)
+                    if is64:  # type, flags, offset, vaddr, paddr, filesz, memsz, align
+                        f.write(struct.pack(end + "IIQQQQQQ", PT_GNU_STACK, 0x6, 0, 0, 0, 0, 0, 16))
+                    else:  # type, offset, vaddr, paddr, filesz, memsz, flags, align
+                        f.write(struct.pack(end + "IIIIIIII", PT_GNU_STACK, 0, 0, 0, 0, 0, 0x6, 16))
+                    return True
+    return False
+
+
 class BaseCCompiler(_pyoomph.SharedLibCCompiler):
     compiler_id:str
     compiler_quality:int
@@ -201,7 +261,9 @@ class TCCBoxCompiler(BaseCCompiler):
             version=importlib.metadata.version("tccbox")
         except Exception:
             pass
-        return self.compiler_id+"|"+version
+        # "|gnustack": libraries cached before _mark_elf_stack_non_executable existed lack the
+        # header and cannot be loaded by glibc 2.41+, so they must not be reused.
+        return self.compiler_id+"|"+version+"|gnustack"
 
     def _compile_impl(self, suppress_compilation: bool, suppress_code_writing: bool, quiet: bool, extra_flags: Sequence[str]) -> bool:
         if suppress_compilation:
@@ -248,6 +310,9 @@ class TCCBoxCompiler(BaseCCompiler):
                     "\nAn implicit declaration warning here means a function used by the generated "
                     "code is missing from pyoomph/jitbridge/jitbridge.h, which is the only "
                     "declaration tcc gets (it is called with -nostdinc).")
+            if os.name != "nt" and not _mark_elf_stack_non_executable(soname):
+                print("WARNING: could not mark the stack of " + soname + " as non-executable; "
+                      "glibc 2.41 and newer will refuse to load it.")
         return True
 
 

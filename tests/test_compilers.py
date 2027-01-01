@@ -25,6 +25,9 @@
 #
 # ========================================================================
 
+import sys
+import pytest
+
 # Import pyoomph
 from pyoomph import *
 from pyoomph.expressions import *
@@ -81,3 +84,32 @@ def test_tcc():
 		err=problem.get_ode("harmonic_oscillator").get_value("error",as_float=True)
 		assert err<1e-4
   
+
+
+def _elf_program_headers(path):
+	"""(p_type, p_flags) of each program header of a little-endian ELF64 file."""
+	import struct
+	with open(path, "rb") as f:
+		data = f.read()
+	assert data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1
+	(phoff,) = struct.unpack_from("<Q", data, 32)
+	phentsize, phnum = struct.unpack_from("<HH", data, 54)
+	return [struct.unpack_from("<II", data, phoff + i * phentsize) for i in range(phnum)]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="ELF only")
+def test_tcc_library_has_non_executable_stack(tmp_path):
+	# tcc writes no PT_GNU_STACK header, and glibc >= 2.41 then refuses to dlopen the library
+	# ("cannot enable executable stack as shared object requires"). pyoomph patches one in.
+	import ctypes
+	import subprocess
+	from pyoomph.generic.ccompiler import _mark_elf_stack_non_executable
+	src = tmp_path / "f.c"
+	src.write_text("int f(int x){return x+1;}\n")
+	lib = tmp_path / "f.so"
+	subprocess.run([sys.executable, "-m", "tccbox", "-shared", "-nostdinc", "-nostdlib", str(src), "-o", str(lib)], check=True)
+	assert _mark_elf_stack_non_executable(str(lib))
+	assert _mark_elf_stack_non_executable(str(lib))  # idempotent
+	stacks = [flags for p_type, flags in _elf_program_headers(str(lib)) if p_type == 0x6474E551]
+	assert stacks == [0x6]  # exactly one PT_GNU_STACK, read+write, not executable
+	assert ctypes.CDLL(str(lib)).f(41) == 42
