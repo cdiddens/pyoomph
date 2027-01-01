@@ -39,6 +39,9 @@ pyoomph compiles the equations of a problem into native code just-in-time. To av
 ``PYOOMPH_JIT_CACHE_TIER2``
       Set to ``0``, ``false``, ``False`` or an empty string to disable the (more experimental) Tier-2 caching. Defaults to enabled (``1``), but only has any effect while ``PYOOMPH_JIT_CACHE`` is also enabled.
 
+``PYOOMPH_JIT_CACHE_TIER2_KEEP``
+      A directory. If set, the Tier-2 bookkeeping keeps the fingerprint and the generated code of every record there, so that a reported Tier-2 mismatch can be compared file by file. Unset by default; only useful when investigating such a mismatch.
+
 MPI
 ~~~
 

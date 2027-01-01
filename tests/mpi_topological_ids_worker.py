@@ -1,6 +1,7 @@
 #  @file
-#  @author Christian Diddens <c.diddens@utwente.nl>
-#  @author Duarte Rocha <d.rocha@utwente.nl>
+#  @author Christian Diddens
+#  @author Duarte Rocha
+#  @author Maxim de Wildt
 #
 #  @section LICENSE
 #
