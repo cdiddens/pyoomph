@@ -36,6 +36,8 @@ from .. import _pyoomph_core as _pyoomph
 import numpy,scipy
 from .assembly import CustomAssemblyBase
 from ..solvers.generic import DefaultMatrixType,zero_csr_rows,csr_rows_to_identity
+if TYPE_CHECKING:
+    from .distributed_la import LinearAlgebraBackend,RowLayout,DistVector
 
 from scipy.sparse import csr_matrix      
 
@@ -774,10 +776,30 @@ class AugmentedAssemblyHandler(CustomAssemblyBase):
         super().__init__()
         self._augdof_spec=None
         self._group_is_scalar:list[bool]=[]
-        self.la=None           # the linear-algebra backend, set once the layouts are known
-        self.base_layout=None  # the BASE dof layout: what the multi-assembly returns blocks on
-        self.augmented_layout=None # what the bordered system is built on
+        # Set by _refresh_layouts() once the augmentation is installed; read through the properties
+        # below, which refuse to hand out None.
+        self._la:Optional["LinearAlgebraBackend"]=None   # the linear-algebra backend
+        self._base_layout:Optional["RowLayout"]=None     # the BASE dof layout: what the multi-assembly returns blocks on
+        self._augmented_layout:Optional["RowLayout"]=None # what the bordered system is built on
         self.eqn_table=None    # naive -> real augmented equation numbers; empty means the identity
+
+    @property
+    def la(self)->"LinearAlgebraBackend":
+        """The linear-algebra backend; exists once initialize() has installed the augmentation."""
+        assert self._la is not None, "initialize() must be called before the layouts are used"
+        return self._la
+
+    @property
+    def base_layout(self)->"RowLayout":
+        """The BASE dof layout, i.e. what the multi-assembly returns blocks on."""
+        assert self._base_layout is not None, "initialize() must be called before the layouts are used"
+        return self._base_layout
+
+    @property
+    def augmented_layout(self)->"RowLayout":
+        """The layout the bordered system is built on."""
+        assert self._augmented_layout is not None, "initialize() must be called before the layouts are used"
+        return self._augmented_layout
 
     def supports_mpi(self)->bool:
         """Whether this handler's algebra is written against a row layout rather than a global one.
@@ -808,9 +830,9 @@ class AugmentedAssemblyHandler(CustomAssemblyBase):
         """
         from .distributed_la import RowLayout,get_la_backend
         problem=self.get_problem()
-        self.la=get_la_backend(problem)
-        self.base_layout=RowLayout.base(problem)
-        self.augmented_layout=RowLayout.augmented(problem)
+        self._la=get_la_backend(problem)
+        self._base_layout=RowLayout.base(problem)
+        self._augmented_layout=RowLayout.augmented(problem)
         self.eqn_table=problem._get_augmented_eqn_table()
 
     def after_layouts_ready(self):
@@ -1230,7 +1252,7 @@ class HopfTracker(CustomBifurcationTracker):
         self.C_local=DistVector.from_global(self.C,self.base_layout)
         self.C_replicated=self.replicated(self.C)
         
-    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None)->NPFloatArray | tuple[NPFloatArray, DefaultMatrixType]: # type: ignore[override] # the base's overloads narrow the return by require_jacobian; every implementation here is the general one
+    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None)->"NPFloatArray | DistVector | tuple[NPFloatArray | DistVector, DefaultMatrixType]": # type: ignore[override] # the base's overloads narrow the return by require_jacobian; every implementation here is the general one
         la,base,aug,table=self.la,self.base_layout,self.augmented_layout,self.eqn_table
         groups=self.group_is_scalar
         Vr,Vi,p,omega=self.split_vectors(1) # Get all the augmented dofs
@@ -1392,7 +1414,7 @@ class _NormalModeBifurcationTrackerBase(CustomBifurcationTracker):
     # Note the consumers (the normal-mode trackers) are still refused under mpirun by
     # supports_mpi(); this is correct here so that migrating them does not also have to find it.
     def _patch_first_row(self)->int:
-        return self.base_layout.first_row if self.base_layout is not None else 0
+        return self._base_layout.first_row if self._base_layout is not None else 0
 
     def patch_residuals(self,eigen:bool,R:list[NPFloatArray] | NPFloatArray):
         if not isinstance(R,list):
@@ -1751,7 +1773,7 @@ class CriticalWavenumberTracker(_NormalModeBifurcationTrackerBase):
         # layout is set here; _refresh_layouts() re-reads it once the augmentation is in.
         from .distributed_la import RowLayout
         from .mpi import get_mpi_nproc,get_mpi_any,mpi_allgather_square_csr
-        self.base_layout=RowLayout.base(prob) if prob.is_distributed() else RowLayout.serial(
+        self._base_layout=RowLayout.base(prob) if prob.is_distributed() else RowLayout.serial(
             prob._get_n_unaugmented_dofs() or prob.ndof())
         # This one solve stays REPLICATED, unlike everything else in this class, and the reason is
         # that it is complex: A = J_c + lambda*M_c with lambda = i*omega. The backend's distributed
@@ -1940,7 +1962,7 @@ class CriticalWavenumberTracker(_NormalModeBifurcationTrackerBase):
         finally:
             kp.value=k0
 
-    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None)->NPFloatArray | tuple[NPFloatArray, DefaultMatrixType]: # type: ignore[override] # see the other implementations
+    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None)->"NPFloatArray | DistVector | tuple[NPFloatArray | DistVector, DefaultMatrixType]": # type: ignore[override] # see the other implementations
         # The imaginary contribution is never named here: every request for it goes through
         # _pairs_assemble, which knows whether the problem has one.
         rc,kn=self.real_contribution,self.mode_parameter
@@ -2354,7 +2376,7 @@ class NormalModeEigenbranchTracker(_NormalModeBifurcationTrackerBase):
         super().__init__(problem,eigenvector,azimuthal_m,cartesian_k,eigenscale,nonlinear_length_constraint)
         self.parameter=None # No parameter means essentially take the real part as adjustable parameter
                 
-    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None)->NPFloatArray | tuple[NPFloatArray, DefaultMatrixType]: # type: ignore[override] # see the other implementations
+    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None)->"NPFloatArray | DistVector | tuple[NPFloatArray | DistVector, DefaultMatrixType]": # type: ignore[override] # see the other implementations
         nl=self.nonlinear_length_constraint
         if not self.has_imag:
             Vr,lamb=self.get_augmented_dofs().split(startindex=1)
@@ -2473,7 +2495,7 @@ class ResidualJacobianParameterDerivativeHandler(AugmentedAssemblyHandler):
     def define_augmented_dofs(self, dofs):
         pass
     
-    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None)->NPFloatArray | tuple[NPFloatArray, DefaultMatrixType]: # type: ignore[override] # the base's overloads narrow the return by require_jacobian; every implementation here is the general one
+    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None)->"NPFloatArray | DistVector | tuple[NPFloatArray | DistVector, DefaultMatrixType]": # type: ignore[override] # the base's overloads narrow the return by require_jacobian; every implementation here is the general one
         if dparameter is None:
             raise ValueError("No parameter specified")
         assm=self.start_multiassembly()
