@@ -2,7 +2,7 @@
 
 ## [0.2.3] - 2027-01-XX
 
-115 commits since 0.2.2. Three themes: every Python bifurcation tracker and the Lyapunov tools now
+126 commits since 0.2.2. Three themes: every Python bifurcation tracker and the Lyapunov tools now
 run under MPI, including `--distribute`; the tutorial scripts are checked against committed
 reference data instead of only for their exit code; and a set of Jacobian defects that only show on
 moving meshes, unequal quadrature weights or in the Hopf normal form. Plus automatic load balancing,
@@ -54,6 +54,9 @@ hyperelastic solids and dimensional global parameters.
 - `find_bifurcation_via_eigenvalues` converges, and starts from either side.
 - A bifurcation tracker, and the arclength continuation state, survive a mesh adaptation.
 - Coincident interfaces are matched only topologically, never by position, on every 3d shape.
+- **Refinement depth is unbounded.** Tree paths are stored per element as digit vectors and packed
+  into as many 64-bit words as the deepest element needs, 15 levels each, only when a state is
+  written. Up to 15 levels state files are unchanged, and older files still load.
 - **gmsh 5 is supported**: meshes are written as MSH 4.1, which meshio can read; gmsh 5 writes
   4.2 by default.
 - The README no longer calls pyoomph early-stage, and describes its actual parallel limitation.
@@ -84,6 +87,16 @@ hyperelastic solids and dimensional global parameters.
 - Under `--distribute`: outputs, adaptation counts and refinement signatures that deadlocked or
   disagreed across ranks.
 - A Pardiso solve whose repaired answer carries no information is refused rather than returned.
+- **Python callbacks under `--omp` could read another thread's arguments**: all threads shared one
+  argument and result buffer per expression, so a residual occasionally came out wrong by up to
+  ~1e-6. Each call now gets its own arrays.
+- **Deep refinement in state files**: paths were a single packed integer, which overflowed silently
+  beyond 20 levels, and on Windows (32-bit `long`) beyond 7, where saving a state recursed until
+  the stack overflowed (`cantilever.py` with the default `max_refinement_level=8`).
+- Loading a state into a distributed mesh that had been adapted before could hang, because the
+  unrefinement ended on each rank separately.
+- **JIT libraries compiled with tcc did not load on glibc 2.41 or newer** ("cannot enable
+  executable stack"): tcc writes no `PT_GNU_STACK` header, so pyoomph now adds a non-executable one.
 
 ### Packaging & CI
 
