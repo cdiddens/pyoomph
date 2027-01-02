@@ -62,18 +62,34 @@ namespace pyoomph
 		return oss.str();
 	}
 
-	// Wraps a buffer this class owns as a numpy array for a Python callback, WITHOUT copying it.
-	// The owner matters: nanobind casts an ndarray built from a bare pointer under
-	// rv_policy::automatic_reference, and ndarray_export() decides to copy from
-	// `th->owner == nullptr && th->self == nullptr`. Handing Python a copy is invisible for an
-	// argument buffer and silently fatal for a result buffer - whatever the callback writes lands in
-	// the copy and the caller reads back its zero-initialised original. The capsule's deleter is
-	// empty because the buffer belongs to the C++ object, not to the array; it exists only to make
-	// the owner non-null.
-	static inline nb::ndarray<nb::numpy, double> callback_buffer_view(double *data, std::initializer_list<size_t> shape)
+	// A fresh array for ONE callback invocation, owned by numpy through its capsule. The argument,
+	// result and derivative buffers used to be members shared by every call of the same expression,
+	// on the assumption that holding the GIL serialises the calls. It does not: the interpreter hands
+	// the GIL to another thread every switch interval (5 ms) WHILE eval() runs, so a second element
+	// thread could overwrite the arguments - or the results - of the first in the middle of its call.
+	// With --omp that gave a wrong residual entry now and then (1e-6 where 1e-16 was right, in ~5% of
+	// the runs of test_hanging_nodes_and_python_callback_are_bit_identical). Owned by the array rather
+	// than a view on a local vector, so a callback that keeps a reference to its arguments cannot dangle.
+	// The owner must not be null in any case: nanobind casts an ndarray built from a bare pointer under
+	// rv_policy::automatic_reference, and ndarray_export() copies when `th->owner == nullptr &&
+	// th->self == nullptr` - invisible for the arguments, silently fatal for a result buffer, whose
+	// writes would land in the copy.
+	struct CallbackArray
 	{
-		return nb::ndarray<nb::numpy, double>(data, shape, nb::capsule(data, [](void *) noexcept {}));
-	}
+		double *data;
+		nb::ndarray<nb::numpy, double> array;
+		CallbackArray(std::initializer_list<size_t> shape, const double *init = nullptr, size_t ninit = 0)
+		{
+			size_t n = 1;
+			for (size_t d : shape)
+				n *= d;
+			data = new double[n > 0 ? n : 1]();
+			if (init)
+				std::copy(init, init + ninit, data);
+			nb::capsule owner(data, [](void *ptr) noexcept { delete[] static_cast<double *>(ptr); });
+			array = nb::ndarray<nb::numpy, double>(data, shape, owner);
+		}
+	};
 
 	// A scalar custom math function y=f(x0,x1,...) implemented in Python (overriding eval()
 	// below) but usable inside symbolic GiNaC expressions (see GiNaC_python_cb_function()). The
@@ -82,12 +98,8 @@ namespace pyoomph
 	// changed) before dispatching to the Python-level eval().
 	class CustomMathExpression : public CustomMathExpressionBase
 	{
-	protected:
-		std::vector<double> argbuffer;
-		unsigned int lastsize = 1;
-
 	public:
-		CustomMathExpression() : CustomMathExpressionBase(), argbuffer(1)
+		CustomMathExpression() : CustomMathExpressionBase()
 		{
 		}
 		virtual double eval(nb::ndarray<nb::numpy, double> &args) { return 0; }
@@ -96,16 +108,11 @@ namespace pyoomph
 		{
 			// Generated code reaches this from inside a threaded element loop, where the calling thread
 			// holds no GIL (see thread_state.hpp: the assembly hands it back before the parallel
-			// region). Taking it here is also what makes the shared argbuffer below safe, since it
-			// serialises the callbacks. On the main thread of a serial run this is a TLS lookup that
-			// finds the GIL already held.
+			// region). On the main thread of a serial run this is a TLS lookup that finds the GIL
+			// already held. The GIL does NOT serialise the calls, see CallbackArray.
 			nb::gil_scoped_acquire gil;
-			if (argbuffer.size() != nargs)
-				argbuffer.resize(nargs);
-			for (unsigned int i = 0; i < nargs; i++)
-				argbuffer[i] = args[i];
-			nb::ndarray<nb::numpy, double> argview = callback_buffer_view(argbuffer.data(), {argbuffer.size()});
-			return this->eval(argview);
+			CallbackArray a({(size_t)nargs}, args, nargs);
+			return this->eval(a.array);
 		}
 
 		// See CustomMathExpressionBase::acquire_leaf_reference()/release_leaf_reference(): pin/unpin
@@ -179,16 +186,8 @@ namespace pyoomph
 	// implementation (see the (flag & 128) branch in _call() below).
 	class CustomMultiReturnExpression : public CustomMultiReturnExpressionBase
 	{
-	protected:
-		std::vector<double> argbuffer;
-		std::vector<double> resbuffer;
-		std::vector<double> derivbuffer;
-		std::vector<double> secondderivbuffer;
-		size_t deriv_nres = 1, deriv_nargs = 1;
-		size_t second_deriv_nres = 0, second_deriv_nargs = 0;
-
 	public:
-		CustomMultiReturnExpression() : CustomMultiReturnExpressionBase(), argbuffer(1), resbuffer(1), derivbuffer(1)
+		CustomMultiReturnExpression() : CustomMultiReturnExpressionBase()
 		{
 		}
 		virtual void eval(int flag, nb::ndarray<nb::numpy, double> &args, nb::ndarray<nb::numpy, double> &result, nb::ndarray<nb::numpy, double> &derivs) {}
@@ -199,22 +198,9 @@ namespace pyoomph
 
 		virtual void _debug_c_code_call(int flag, double *args, unsigned int nargs, double *res, unsigned int nres, double *derivs)
 		{
-			if (argbuffer.size() != nargs)
-				argbuffer.resize(nargs);
-			if (resbuffer.size() != nres)
-				resbuffer.resize(nres);
-			if (flag && (deriv_nres != nres || deriv_nargs != nargs))
-			{
-				derivbuffer.resize((size_t)nres * nargs);
-				deriv_nres = nres;
-				deriv_nargs = nargs;
-			}
-			for (unsigned int i = 0; i < nargs; i++)
-				argbuffer[i] = args[i];
-			nb::ndarray<nb::numpy, double> argview = callback_buffer_view(argbuffer.data(), {argbuffer.size()});
-			nb::ndarray<nb::numpy, double> resview = callback_buffer_view(resbuffer.data(), {resbuffer.size()});
-			nb::ndarray<nb::numpy, double> derivview = callback_buffer_view(derivbuffer.data(), {deriv_nres, deriv_nargs});
-			this->eval(flag, argview, resview, derivview);
+			CallbackArray a({(size_t)nargs}, args, nargs), r({(size_t)nres}), d({(size_t)nres, (size_t)nargs});
+			this->eval(flag, a.array, r.array, d.array);
+			const double *resbuffer = r.data, *derivbuffer = d.data;
 			for (unsigned int i = 0; i < nres; i++)
 			{
 				double resi = resbuffer[i];
@@ -249,9 +235,8 @@ namespace pyoomph
 		{
 			// Generated code reaches this from inside a threaded element loop, where the calling thread
 			// holds no GIL (see thread_state.hpp: the assembly hands it back before the parallel
-			// region). Taking it here is also what makes the shared argbuffer below safe, since it
-			// serialises the callbacks. On the main thread of a serial run this is a TLS lookup that
-			// finds the GIL already held.
+			// region). On the main thread of a serial run this is a TLS lookup that finds the GIL
+			// already held. The GIL does NOT serialise the calls, see CallbackArray.
 			nb::gil_scoped_acquire gil;
 			if (flag & 128)
 			{
@@ -259,30 +244,11 @@ namespace pyoomph
 				_debug_c_code_call(flag, args, nargs, res, nres, derivs);
 				return;
 			}
-			if (argbuffer.size() != nargs)
-				argbuffer.resize(nargs);
-			if (resbuffer.size() != nres)
-				resbuffer.resize(nres);
-			if (flag && (deriv_nres != nres || deriv_nargs != nargs))
-			{
-				derivbuffer.resize((size_t)nres * nargs);
-				deriv_nres = nres;
-				deriv_nargs = nargs;
-			}
-			for (unsigned int i = 0; i < nargs; i++)
-				argbuffer[i] = args[i];
-			nb::ndarray<nb::numpy, double> argview = callback_buffer_view(argbuffer.data(), {argbuffer.size()});
-			nb::ndarray<nb::numpy, double> resview = callback_buffer_view(resbuffer.data(), {resbuffer.size()});
-			nb::ndarray<nb::numpy, double> derivview = callback_buffer_view(derivbuffer.data(), {deriv_nres, deriv_nargs});
-			this->eval(flag, argview, resview, derivview);
-			for (unsigned int i = 0; i < nres; i++)
-				res[i] = resbuffer[i];
+			CallbackArray a({(size_t)nargs}, args, nargs), r({(size_t)nres}), d({(size_t)nres, (size_t)nargs});
+			this->eval(flag, a.array, r.array, d.array);
+			std::copy(r.data, r.data + nres, res);
 			if (flag)
-			{
-				for (unsigned int i = 0; i < nres; i++)
-					for (unsigned int j = 0; j < nargs; j++)
-						derivs[i * nargs + j] = derivbuffer[i * nargs + j];
-			}
+				std::copy(d.data, d.data + (size_t)nres * nargs, derivs);
 		}
 
 		// The Hessian counterpart of _call(), reached through invoke_multi_ret_hessian. Same buffer
@@ -291,29 +257,10 @@ namespace pyoomph
 		void _call_second_derivatives(int flag, double *args, unsigned int nargs, double *res, unsigned int nres, double *derivs, double *second_derivs) override
 		{
 			nb::gil_scoped_acquire gil; // See _call() above for why this is taken here.
-			if (argbuffer.size() != nargs)
-				argbuffer.resize(nargs);
-			if (resbuffer.size() != nres)
-				resbuffer.resize(nres);
-			if (deriv_nres != nres || deriv_nargs != nargs)
-			{
-				derivbuffer.resize((size_t)nres * nargs);
-				deriv_nres = nres;
-				deriv_nargs = nargs;
-			}
-			if (second_deriv_nres != nres || second_deriv_nargs != nargs)
-			{
-				secondderivbuffer.resize((size_t)nres * nargs * nargs);
-				second_deriv_nres = nres;
-				second_deriv_nargs = nargs;
-			}
-			for (unsigned int i = 0; i < nargs; i++)
-				argbuffer[i] = args[i];
-			nb::ndarray<nb::numpy, double> argview = callback_buffer_view(argbuffer.data(), {argbuffer.size()});
-			nb::ndarray<nb::numpy, double> resview = callback_buffer_view(resbuffer.data(), {resbuffer.size()});
-			nb::ndarray<nb::numpy, double> derivview = callback_buffer_view(derivbuffer.data(), {deriv_nres, deriv_nargs});
-			nb::ndarray<nb::numpy, double> secondview = callback_buffer_view(secondderivbuffer.data(), {second_deriv_nres, second_deriv_nargs, second_deriv_nargs});
-			this->eval_second_derivatives(argview, resview, derivview, secondview);
+			CallbackArray a({(size_t)nargs}, args, nargs), r({(size_t)nres}), d({(size_t)nres, (size_t)nargs}),
+				d2({(size_t)nres, (size_t)nargs, (size_t)nargs});
+			this->eval_second_derivatives(a.array, r.array, d.array, d2.array);
+			const double *resbuffer = r.data, *derivbuffer = d.data, *secondderivbuffer = d2.data;
 			if (flag & PYOOMPH_MULTIRET_FLAG_DEBUG_PYTHON_VS_C)
 			{
 				// The generated code already ran its own C implementation into these arrays; report where

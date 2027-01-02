@@ -213,6 +213,31 @@ def test_hanging_nodes_and_python_callback_are_bit_identical(tmp_path):
 
 
 @requires_openmp
+def test_python_callback_arguments_are_private_to_the_thread(tmp_path):
+    # The callback's argument buffer used to be shared by all threads, guarded only by the GIL - which
+    # the interpreter hands to another thread every switch interval WHILE eval() runs. A second thread
+    # then overwrote the first one's arguments mid-call, and a residual entry came out ~1e-6 instead of
+    # ~1e-16, in about 5% of the runs of the test above. A tiny switch interval makes the hand-over
+    # happen inside nearly every call.
+    import sys
+    with _AdaptivePoisson() as p:
+        p.set_output_directory(str(tmp_path))
+        p.initialise()
+        p.max_refinement_level = 3
+        for _ in range(2):
+            p.solve()
+            p.adapt()
+        p.solve()
+        old = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            for _ in range(5):
+                _assert_threaded_matches_serial(p)
+        finally:
+            sys.setswitchinterval(old)
+
+
+@requires_openmp
 def test_eigenproblem_matrices_are_bit_identical(tmp_path):
     with _Bratu() as p:
         p.set_output_directory(str(tmp_path))
